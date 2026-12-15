@@ -32,7 +32,7 @@ describe("Telegram presentation renderer", () => {
     expect(addresses.actions).toEqual([
       { type: "selectAddress", id: 7 },
       { type: "prompt", field: "address" },
-      { type: "command", name: "home" },
+      { type: "back" },
     ]);
 
     const suggestions = capture("suggestions", [
@@ -154,7 +154,7 @@ describe("Telegram presentation renderer", () => {
     expect(emptyCart.output.text.toLowerCase()).toContain("empty");
     expect(emptyCart.actions).toEqual([
       { type: "prompt", field: "search" },
-      { type: "command", name: "home" },
+      { type: "back" },
     ]);
 
     const cart = capture("cart", {
@@ -220,7 +220,7 @@ describe("Telegram presentation renderer", () => {
     const tipPrompt = capture("prompt", { field: "tip" });
     expect(tipPrompt.output.text.toLowerCase()).toContain("reply directly");
     expect(tipPrompt.output.text.toLowerCase()).toContain("minor units");
-    expect(tipPrompt.actions).toEqual([{ type: "command", name: "checkout" }]);
+    expect(tipPrompt.actions).toEqual([{ type: "back" }]);
 
     const answerPrompt = capture("prompt", {
       field: "answer",
@@ -351,7 +351,7 @@ describe("Telegram presentation renderer", () => {
     expect(unknownRecovery.actions).toEqual([
       { type: "prompt", field: "order" },
       { type: "checkedNoOrder" },
-      { type: "command", name: "home" },
+      { type: "back" },
     ]);
 
     const knownRecovery = capture("recovery", {
@@ -362,22 +362,19 @@ describe("Telegram presentation renderer", () => {
     });
     expect(knownRecovery.actions).toEqual([
       { type: "prompt", field: "order" },
-      { type: "command", name: "home" },
+      { type: "back" },
     ]);
 
     const del = capture("delete", { deferred: true });
     expect(del.output.text.toLowerCase()).toContain("retained");
-    expect(del.actions).toEqual([
-      { type: "erase" },
-      { type: "command", name: "home" },
-    ]);
+    expect(del.actions).toEqual([{ type: "erase" }, { type: "back" }]);
 
     const orders = capture("orders", [
       { key: "k1", vendor: "Mama Put", status: "preparing", payment: "paid" },
     ]);
     expect(orders.actions).toEqual([
       { type: "track", key: "k1" },
-      { type: "command", name: "home" },
+      { type: "back" },
     ]);
 
     const history = capture("history", [
@@ -385,7 +382,7 @@ describe("Telegram presentation renderer", () => {
     ]);
     expect(history.actions).toEqual([
       { type: "reorder", key: "k1" },
-      { type: "command", name: "home" },
+      { type: "back" },
     ]);
 
     const home = capture("home", {
@@ -665,8 +662,9 @@ describe("Telegram presentation renderer", () => {
       const homeMsgId = last().id;
       await click("Search Food");
       expect(last().id).toBe(homeMsgId);
-      await click("Cancel");
+      await click("← Back");
       expect(last().id).toBe(homeMsgId);
+      expect(last().text).toContain("Chowdeck Menu");
       await click("Addresses");
       expect(last().id).toBe(homeMsgId);
       await click("10 Admiralty Way");
@@ -675,8 +673,19 @@ describe("Telegram presentation renderer", () => {
       const browseMsgId = last().id;
       await click("Mama Put");
       expect(last().id).toBe(browseMsgId);
+      expect(last().text).toContain("Mama Put");
+      await click("← Back");
+      expect(last().id).toBe(browseMsgId);
+      expect(last().text).toContain("Restaurants");
+      await click("Mama Put");
+      expect(last().id).toBe(browseMsgId);
       await click("Add Jollof");
       expect(last().id).toBe(browseMsgId);
+      await click("Checkout");
+      expect(last().id).toBe(browseMsgId);
+      await click("← Back");
+      expect(last().id).toBe(browseMsgId);
+      expect(last().text).toContain("Cart");
       await click("Checkout");
       expect(last().id).toBe(browseMsgId);
       await click("Wallet");

@@ -48,7 +48,7 @@ export function telegram(
     }
   });
   async function startLogin(chatId: string) {
-    handlers?.reset(chatId);
+    handlers?.reset(chatId, true);
     const url = await auth.login(chatId);
     const sent = await bot.api.sendMessage(
       chatId,
@@ -93,7 +93,7 @@ export function telegram(
   });
   bot.command("logout", async (ctx) => {
     const user = String(ctx.chat.id);
-    handlers?.reset(user);
+    handlers?.reset(user, true);
     loginMessages.delete(user);
     await auth.logout(user);
     await ctx.reply(
@@ -113,7 +113,7 @@ export function telegram(
     const message = ctx.callbackQuery.message;
     if (!message) return;
     const yes = ctx.match[1] === "y";
-    handlers?.reset(String(ctx.from.id));
+    handlers?.reset(String(ctx.from.id), true);
     await auth.confirm(
       String(message.chat.id),
       ctx.match[2]!,

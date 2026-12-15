@@ -61,6 +61,7 @@ export type Action =
     }
   | { type: "approve" | "cancel" | "erase" | "checkedNoOrder" }
   | { type: "reorder" | "track"; key: string }
+  | { type: "back" }
   | { type: "command"; name: Command; input?: string };
 function amountFromText(input: string) {
   valid(/^\d+$/.test(input));
@@ -120,14 +121,20 @@ export function registerOrdering(
     string,
     { generation: string; expires: number }
   >();
+  type NavEntry = { kind: string; action: Action };
+  const nav = new Map<
+    string,
+    { generation: string; current?: NavEntry; stack: NavEntry[] }
+  >();
   const active = new Map<string, Binding>();
   const prompts = new Map<
     string,
     { binding: Binding; field: string; code?: string }
   >();
-  function reset(user: string) {
+  function reset(user: string, clearHistory = false) {
     active.delete(user);
     prompts.delete(user);
+    if (clearHistory) nav.delete(user);
   }
   const sweep = () => {
     ai.sweep();
@@ -164,10 +171,83 @@ export function registerOrdering(
       action: Action | { type: "natural"; text: string },
       source?: Binding,
       input?: string,
+      navigatingBack = false,
     ): Promise<unknown> {
       const { generation, s, enabled } = await state();
       if (source)
         valid(source.generation === generation && source.expires > Date.now());
+      function viewEntry(kind: string, data: unknown): NavEntry | undefined {
+        switch (kind) {
+          case "home":
+            return { kind, action: { type: "command", name: "home" } };
+          case "addresses":
+            return { kind, action: { type: "command", name: "address" } };
+          case "results": {
+            const page =
+              data && typeof data === "object" && "page" in data
+                ? Number((data as { page?: number }).page ?? 0)
+                : 0;
+            return s.query
+              ? { kind, action: { type: "page", page } }
+              : undefined;
+          }
+          case "menu":
+            return s.vendor
+              ? { kind, action: { type: "vendor", id: s.vendor } }
+              : undefined;
+          case "cart":
+            return { kind, action: { type: "command", name: "cart" } };
+          case "vouchers":
+            return { kind, action: { type: "command", name: "vouchers" } };
+          case "payments":
+            return { kind, action: { type: "command", name: "checkout" } };
+          case "orders":
+            return { kind, action: { type: "command", name: "track" } };
+          case "history":
+            return { kind, action: { type: "command", name: "reorder" } };
+          case "ai":
+            return { kind, action: { type: "command", name: "ai" } };
+          default:
+            return undefined;
+        }
+      }
+      function recordNav(kind: string, data: unknown) {
+        let entry = nav.get(user);
+        if (!entry || entry.generation !== generation) {
+          entry = { generation, stack: [] };
+          nav.set(user, entry);
+        }
+        const next = viewEntry(kind, data);
+        if (kind === "home") {
+          entry.stack = [];
+          entry.current = next;
+          return;
+        }
+        if (navigatingBack) {
+          entry.current = next;
+          return;
+        }
+        if (!next) {
+          if (
+            entry.current &&
+            entry.stack[entry.stack.length - 1]?.kind !== entry.current.kind
+          ) {
+            entry.stack.push(entry.current);
+            if (entry.stack.length > 20) entry.stack.shift();
+          }
+          entry.current = undefined;
+          return;
+        }
+        if (entry.current && entry.current.kind !== next.kind) {
+          if (
+            entry.stack[entry.stack.length - 1]?.kind !== entry.current.kind
+          ) {
+            entry.stack.push(entry.current);
+            if (entry.stack.length > 20) entry.stack.shift();
+          }
+        }
+        entry.current = next;
+      }
       async function show(
         kind: string,
         data: unknown,
@@ -228,6 +308,7 @@ export function registerOrdering(
           cart: kind === "cart" && data !== null ? cart.parse(data) : undefined,
         };
         active.set(user, binding);
+        recordNav(kind, data);
         return binding;
       }
       async function deliver(card: Card) {
@@ -340,6 +421,27 @@ export function registerOrdering(
           ...notes,
         });
         await show("cart", data);
+      }
+      if (action.type === "back") {
+        const entry = nav.get(user);
+        const stack =
+          entry && entry.generation === generation ? entry.stack : [];
+        let target: NavEntry | undefined;
+        while (stack.length > 0) {
+          const popped = stack.pop();
+          if (popped && popped.kind !== entry?.current?.kind) {
+            target = popped;
+            break;
+          }
+        }
+        if (!target) {
+          return dispatch({ type: "command", name: "home" }, source, "", true);
+        }
+        try {
+          return await dispatch(target.action, source, undefined, true);
+        } catch {
+          return dispatch({ type: "command", name: "home" }, source, "", true);
+        }
       }
       if (action.type === "natural") {
         if (!enabled) return;
@@ -705,7 +807,7 @@ export function registerOrdering(
         }
         case "erase":
           await logout(user, true);
-          reset(user);
+          reset(user, true);
           return show("deleted", {});
       }
     }
@@ -841,6 +943,11 @@ export function registerOrdering(
       message: messageId,
       actions,
       expires: Date.now() + 300000,
+    });
+    nav.set(user, {
+      generation,
+      current: { kind: "home", action: { type: "command", name: "home" } },
+      stack: [],
     });
   }
   return { reset, sweep, home };

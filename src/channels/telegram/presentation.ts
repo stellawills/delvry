@@ -426,8 +426,8 @@ function renderAddresses(data: unknown, bind: Parameters<Renderer>[1]) {
   }
 
   kb.text("➕ Add Address", bind({ type: "prompt", field: "address" })).text(
-    "🏠 Home",
-    bind({ type: "command", name: "home" }),
+    "← Back",
+    bind({ type: "back" }),
   );
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
@@ -478,7 +478,7 @@ function renderSuggestions(data: unknown, bind: Parameters<Renderer>[1]) {
   kb.text("🔍 Search Again", bind({ type: "prompt", field: "address" }))
     .text("📍 Saved", bind({ type: "command", name: "address" }))
     .row()
-    .text("🏠 Home", bind({ type: "command", name: "home" }));
+    .text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -489,7 +489,7 @@ function renderResolved(data: unknown, bind: Parameters<Renderer>[1]) {
     kb.text("🔍 Search Again", bind({ type: "prompt", field: "address" }))
       .text("📍 Saved", bind({ type: "command", name: "address" }))
       .row()
-      .text("🏠 Home", bind({ type: "command", name: "home" }));
+      .text("← Back", bind({ type: "back" }));
     return {
       text: "😕 Could not resolve complete address details.\n\nTry another search with a street name or landmark.",
       reply_markup: kb,
@@ -515,7 +515,7 @@ function renderResolved(data: unknown, bind: Parameters<Renderer>[1]) {
   kb.text("💾 Review & Save Address", bind({ type: "address", fields }))
     .row()
     .text("🔍 Search Again", bind({ type: "prompt", field: "address" }))
-    .text("🏠 Home", bind({ type: "command", name: "home" }));
+    .text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -526,7 +526,7 @@ function renderSelected(data: unknown, bind: Parameters<Renderer>[1]) {
     .text("🔁 Reorder", bind({ type: "command", name: "reorder" }))
     .row()
     .text("📍 Change Address", bind({ type: "command", name: "address" }))
-    .text("🏠 Home", bind({ type: "command", name: "home" }));
+    .text("← Back", bind({ type: "back" }));
   return {
     text: [
       "✅ Delivery Address Active",
@@ -594,7 +594,7 @@ function renderResults(data: unknown, bind: Parameters<Renderer>[1]) {
 
   kb.text("🔍 New Search", bind({ type: "prompt", field: "search" }))
     .text("🛒 Cart", bind({ type: "command", name: "cart" }))
-    .text("🏠 Home", bind({ type: "command", name: "home" }));
+    .text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -691,7 +691,7 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
 
   kb.text("🛒 Cart", bind({ type: "command", name: "cart" }))
     .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
-    .text("🏠 Home", bind({ type: "command", name: "home" }));
+    .text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -722,11 +722,11 @@ function renderCart(data: unknown, bind: Parameters<Renderer>[1]) {
       "Browse restaurants to add items:",
     );
     kb.text("🔍 Search Food", bind({ type: "prompt", field: "search" })).text(
-      "🏠 Home",
-      bind({ type: "command", name: "home" }),
+      "← Back",
+      bind({ type: "back" }),
     );
     if (vendorId) {
-      kb.row().text("📖 Back to Menu", bind({ type: "vendor", id: vendorId }));
+      kb.row().text("📖 Menu", bind({ type: "vendor", id: vendorId }));
     }
     return { text: clamp(lines.join("\n")), reply_markup: kb };
   }
@@ -783,7 +783,7 @@ function renderCart(data: unknown, bind: Parameters<Renderer>[1]) {
   if (vendorId) {
     kb.text("📖 Menu", bind({ type: "vendor", id: vendorId }));
   }
-  kb.text("🏠 Home", bind({ type: "command", name: "home" }));
+  kb.text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -868,7 +868,7 @@ function renderVouchers(data: unknown, bind: Parameters<Renderer>[1]) {
 
   kb.text("🛒 Cart", bind({ type: "command", name: "cart" }))
     .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
-    .text("🏠 Home", bind({ type: "command", name: "home" }));
+    .text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -878,8 +878,6 @@ function renderPrompt(data: unknown, bind: Parameters<Renderer>[1]) {
   const question = asString(record.question);
 
   let text: string;
-  let backAction: Action = { type: "command", name: "home" };
-  let backLabel = "🏠 Cancel";
 
   switch (field) {
     case "address":
@@ -888,8 +886,6 @@ function renderPrompt(data: unknown, bind: Parameters<Renderer>[1]) {
         DIVIDER,
         "↩️ Reply directly to this message with your street, estate, or landmark.",
       ].join("\n");
-      backAction = { type: "command", name: "address" };
-      backLabel = "⬅️ Back to Addresses";
       break;
     case "search":
       text = [
@@ -904,8 +900,6 @@ function renderPrompt(data: unknown, bind: Parameters<Renderer>[1]) {
         DIVIDER,
         "↩️ Reply directly to this message with your note for the kitchen.",
       ].join("\n");
-      backAction = { type: "command", name: "cart" };
-      backLabel = "⬅️ Back to Cart";
       break;
     case "deliveryNote":
       text = [
@@ -913,8 +907,6 @@ function renderPrompt(data: unknown, bind: Parameters<Renderer>[1]) {
         DIVIDER,
         "↩️ Reply directly to this message with gate code or directions for the rider.",
       ].join("\n");
-      backAction = { type: "command", name: "cart" };
-      backLabel = "⬅️ Back to Cart";
       break;
     case "tip":
       text = [
@@ -923,8 +915,6 @@ function renderPrompt(data: unknown, bind: Parameters<Renderer>[1]) {
         "↩️ Reply directly to this message with integer minor units:",
         "• 50000 = ₦500.00 · 100 = GH₵1.00 · 500 = CFA 500 · 0 = no tip",
       ].join("\n");
-      backAction = { type: "command", name: "checkout" };
-      backLabel = "⬅️ Back to Payment";
       break;
     case "order":
       text = [
@@ -932,8 +922,6 @@ function renderPrompt(data: unknown, bind: Parameters<Renderer>[1]) {
         DIVIDER,
         "↩️ Reply directly to this message with the Chowdeck order ID from your order history so we can verify ownership and attach live tracking.",
       ].join("\n");
-      backAction = { type: "command", name: "track" };
-      backLabel = "⬅️ Back";
       break;
     case "answer":
       text = [
@@ -943,15 +931,13 @@ function renderPrompt(data: unknown, bind: Parameters<Renderer>[1]) {
         "",
         "↩️ Reply directly to this message with your answer. It is sent only to claim the voucher and is never echoed or stored.",
       ].join("\n");
-      backAction = { type: "command", name: "vouchers" };
-      backLabel = "⬅️ Back to Vouchers";
       break;
     default:
       text = "↩️ Reply directly to this message with your input.";
       break;
   }
 
-  const kb = new InlineKeyboard().text(backLabel, bind(backAction));
+  const kb = new InlineKeyboard().text("← Back", bind({ type: "back" }));
   return { text: clamp(text), reply_markup: kb };
 }
 
@@ -1156,7 +1142,7 @@ function renderPayments(data: unknown, bind: Parameters<Renderer>[1]) {
     .text("🎟️ Vouchers", bind({ type: "command", name: "vouchers" }))
     .row()
     .text("🛒 Cart", bind({ type: "command", name: "cart" }))
-    .text("🏠 Home", bind({ type: "command", name: "home" }));
+    .text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -1290,11 +1276,11 @@ function renderOrders(data: unknown, bind: Parameters<Renderer>[1]) {
   if (count === 0) {
     lines.push("No active orders in this session yet.");
     kb.text("🔍 Search Food", bind({ type: "prompt", field: "search" })).text(
-      "🏠 Home",
-      bind({ type: "command", name: "home" }),
+      "← Back",
+      bind({ type: "back" }),
     );
   } else {
-    kb.text("🏠 Home", bind({ type: "command", name: "home" }));
+    kb.text("← Back", bind({ type: "back" }));
   }
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
@@ -1324,11 +1310,11 @@ function renderHistory(data: unknown, bind: Parameters<Renderer>[1]) {
   if (count === 0) {
     lines.push("No previous orders found to reorder.");
     kb.text("🔍 Search Food", bind({ type: "prompt", field: "search" })).text(
-      "🏠 Home",
-      bind({ type: "command", name: "home" }),
+      "← Back",
+      bind({ type: "back" }),
     );
   } else {
-    kb.text("🏠 Home", bind({ type: "command", name: "home" }));
+    kb.text("← Back", bind({ type: "back" }));
   }
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
@@ -1443,7 +1429,7 @@ function renderRecovery(data: unknown, bind: Parameters<Renderer>[1]) {
     ).row();
   }
 
-  kb.text("🏠 Home", bind({ type: "command", name: "home" }));
+  kb.text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -1463,15 +1449,12 @@ function renderDelete(data: unknown, bind: Parameters<Renderer>[1]) {
   const kb = new InlineKeyboard()
     .text("🗑️ Confirm Delete My Data", bind({ type: "erase" }))
     .row()
-    .text("🏠 Keep My Data", bind({ type: "command", name: "home" }));
+    .text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
 function renderDeleted(bind: Parameters<Renderer>[1]) {
-  const kb = new InlineKeyboard().text(
-    "🏠 Home",
-    bind({ type: "command", name: "home" }),
-  );
+  const kb = new InlineKeyboard().text("← Back", bind({ type: "back" }));
   return {
     text: "✅ Your local data has been deleted.\n\nAny active unresolved checkout guard stays protected until resolved. Send /login anytime to reconnect.",
     reply_markup: kb,
@@ -1484,7 +1467,7 @@ function renderAi(data: unknown, bind: Parameters<Renderer>[1]) {
   const kb = new InlineKeyboard();
 
   if (!available) {
-    kb.text("🏠 Home", bind({ type: "command", name: "home" }));
+    kb.text("← Back", bind({ type: "back" }));
     return {
       text: [
         "✨ AI Assistant",
@@ -1509,7 +1492,7 @@ function renderAi(data: unknown, bind: Parameters<Renderer>[1]) {
   if (endpoint) destinationLines.push(`🌐 Endpoint: ${endpoint}`);
 
   if (!linked) {
-    kb.text("🏠 Home", bind({ type: "command", name: "home" }));
+    kb.text("← Back", bind({ type: "back" }));
     return {
       text: clamp(
         [
@@ -1527,7 +1510,7 @@ function renderAi(data: unknown, bind: Parameters<Renderer>[1]) {
     kb.text(
       "🛑 Turn AI Off",
       bind({ type: "command", name: "ai", input: "off" }),
-    ).text("🏠 Home", bind({ type: "command", name: "home" }));
+    ).text("← Back", bind({ type: "back" }));
     return {
       text: clamp(
         [
@@ -1549,7 +1532,7 @@ function renderAi(data: unknown, bind: Parameters<Renderer>[1]) {
       bind({ type: "command", name: "ai", input: "on" }),
     )
       .row()
-      .text("🏠 Not Now — Back Home", bind({ type: "command", name: "home" }));
+      .text("← Back", bind({ type: "back" }));
     return {
       text: clamp(
         [
@@ -1567,8 +1550,8 @@ function renderAi(data: unknown, bind: Parameters<Renderer>[1]) {
   }
 
   kb.text("✨ Enable AI", bind({ type: "command", name: "ai" })).text(
-    "🏠 Home",
-    bind({ type: "command", name: "home" }),
+    "← Back",
+    bind({ type: "back" }),
   );
   return {
     text: clamp(
@@ -1596,7 +1579,7 @@ function renderAiFallback(data: unknown, bind: Parameters<Renderer>[1]) {
     .text("🛒 Cart", bind({ type: "command", name: "cart" }))
     .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
     .row()
-    .text("🏠 Home", bind({ type: "command", name: "home" }));
+    .text("← Back", bind({ type: "back" }));
   return {
     text: clamp(
       [
@@ -1615,7 +1598,7 @@ function renderCancelled(bind: Parameters<Renderer>[1]) {
     .text("🛒 Cart", bind({ type: "command", name: "cart" }))
     .text("📍 Addresses", bind({ type: "command", name: "address" }))
     .row()
-    .text("🏠 Home", bind({ type: "command", name: "home" }));
+    .text("← Back", bind({ type: "back" }));
   return {
     text: "❌ Action cancelled — no changes were submitted.",
     reply_markup: kb,
@@ -1670,10 +1653,10 @@ export const render: Renderer = (model, bind) => {
       return renderCancelled(bind);
     default:
       return {
-        text: "🍽️ View updated — tap below to open the menu.",
+        text: "🍽️ View updated — tap below to go back.",
         reply_markup: new InlineKeyboard().text(
-          "🏠 Home",
-          bind({ type: "command", name: "home" }),
+          "← Back",
+          bind({ type: "back" }),
         ),
       };
   }
