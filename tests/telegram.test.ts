@@ -1,0 +1,52 @@
+import { it, expect, vi } from "vitest";
+import { telegram } from "../src/channels/telegram/adapter.js";
+import { loadConfig } from "../src/config/env.js";
+it("limits login to permitted private senders and ignores duplicate updates", async () => {
+  const login = vi.fn(async () => "https://example.org/login");
+  const { bot } = telegram(
+    loadConfig({
+      TELEGRAM_BOT_TOKEN: "fixture",
+      TELEGRAM_ALLOWED_USER_IDS: "42",
+    }),
+    {
+      login,
+      logout: vi.fn(),
+      callback: vi.fn(),
+      confirm: vi.fn(),
+      probe: vi.fn(),
+    },
+  );
+  bot.botInfo = {
+    id: 1,
+    is_bot: true,
+    first_name: "bot",
+    username: "test_bot",
+    can_join_groups: false,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  bot.api.config.use(async () => ({ ok: true, result: true as never }));
+  const update = (id: number, n: number, group = false) =>
+    bot.handleUpdate({
+      update_id: n,
+      message: {
+        message_id: 1,
+        date: 1,
+        from: { id, is_bot: false, first_name: "tester" },
+        chat: group
+          ? { id: -1, type: "group", title: "group" }
+          : { id, type: "private", first_name: "tester" },
+        text: "/login",
+        entities: [{ type: "bot_command", offset: 0, length: 6 }],
+      },
+    });
+  await update(42, 1, true);
+  await update(43, 2);
+  expect(login).not.toHaveBeenCalled();
+  await update(42, 3);
+  await update(42, 3);
+  expect(login).toHaveBeenCalledExactlyOnceWith("42");
+});

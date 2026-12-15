@@ -1,0 +1,24 @@
+services:
+  bot:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_TYPE: postgres
+      DATABASE_URL: postgres://delvry:${DB_PASSWORD:?Set a URL-safe database password}@postgres:5432/delvry
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: delvry
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+      POSTGRES_DB: delvry
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD","pg_isready","-U","delvry"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+volumes:
+  postgres:

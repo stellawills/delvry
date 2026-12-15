@@ -1,0 +1,30 @@
+services:
+  bot:
+    volumes:
+      - mysql-public:/mysql-public:ro
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DATABASE_TYPE: mysql
+      MYSQL_PUBLIC_KEY_FILE: /mysql-public/public_key.pem
+      DATABASE_URL: mysql://delvry:${DB_PASSWORD:?Set a URL-safe database password}@mysql:3306/delvry
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_USER: delvry
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+      MYSQL_DATABASE: delvry
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    volumes:
+      - mysql:/var/lib/mysql
+      - mysql-public:/mysql-public
+    healthcheck:
+      test: ["CMD-SHELL","mysqladmin ping -h 127.0.0.1 && cp /var/lib/mysql/public_key.pem /mysql-public/key.tmp && chmod 644 /mysql-public/key.tmp && mv /mysql-public/key.tmp /mysql-public/public_key.pem"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+volumes:
+  mysql:
+  mysql-public:

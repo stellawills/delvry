@@ -1,0 +1,725 @@
+import { randomBytes } from "node:crypto";
+import { z } from "zod";
+import type { Bot, InlineKeyboard } from "grammy";
+import type { Storage, ordering } from "../../core/ordering.js";
+import type { Config } from "../../storage/types.js";
+import type { Args } from "../../providers/chowdeck.js";
+import { money } from "../../core/currency.js";
+import { assistant } from "../../core/ai/agent.js";
+
+type Orders = ReturnType<typeof ordering>;
+type Api = ReturnType<Orders>;
+type Card = Parameters<Parameters<Api["address"]>[1]>[0];
+type Model = { kind: string; data: unknown };
+type Output = { text: string; reply_markup?: InlineKeyboard };
+const identifier = z.number().int().positive();
+const item = z.object({
+  item_id: identifier,
+  type: z.literal("menu").default("menu"),
+  quantity: z.number().int().min(0).max(50),
+  pack_reference: z.string().min(1).max(100).optional(),
+  modifiers: z
+    .array(
+      z.object({
+        id: identifier,
+        menu_group_id: identifier,
+        quantity: z.number().int().min(1).max(50),
+      }),
+    )
+    .max(30)
+    .optional(),
+});
+const cart = z.object({
+  vendor_id: identifier,
+  address_id: identifier,
+  items: z.array(item).max(100),
+  currency: z.string(),
+  total: z.number().int().nonnegative(),
+  customer_vendor_note: z.string().max(500).optional(),
+  customer_delivery_note: z.string().max(500).optional(),
+});
+type Item = z.input<typeof item>;
+export type Action =
+  | { type: "selectAddress" | "vendor" | "category"; id: number }
+  | { type: "page"; page: number }
+  | { type: "resolve"; place_id: string }
+  | { type: "address"; fields: Args }
+  | { type: "add"; item: Item }
+  | { type: "quantity"; index: number; quantity: number }
+  | {
+      type: "prompt";
+      field:
+        "address" | "vendorNote" | "deliveryNote" | "order" | "tip" | "search";
+    }
+  | { type: "claim"; code: string; question?: string }
+  | { type: "apply"; codes: string[] }
+  | {
+      type: "payment";
+      method: "wallet" | "card";
+      card?: number;
+      split?: boolean;
+    }
+  | { type: "approve" | "cancel" | "erase" | "checkedNoOrder" }
+  | { type: "reorder" | "track"; key: string }
+  | { type: "command"; name: Command };
+function amountFromText(input: string) {
+  valid(/^\d+$/.test(input));
+  return z.number().int().nonnegative().parse(Number(input));
+}
+const commands = [
+  "address",
+  "search",
+  "cart",
+  "vouchers",
+  "checkout",
+  "track",
+  "reorder",
+  "delete_data",
+  "ai",
+] as const;
+type Command = (typeof commands)[number];
+export type Renderer = (
+  model: Model,
+  bind: (action: Action) => string,
+) => Output;
+type Binding = {
+  generation: string;
+  message: number;
+  expires: number;
+  actions: Map<string, Action>;
+  card?: Card;
+  attempt?: string;
+  cart?: unknown;
+};
+type State = {
+  address?: number;
+  vendor?: number;
+  query?: string;
+  codes?: string[];
+  tip?: number;
+  session?: string;
+};
+const token = () => randomBytes(16).toString("base64url");
+const valid = (ok: unknown) => {
+  if (!ok) throw Error("Invalid selection");
+};
+export function registerOrdering(
+  bot: Bot,
+  cfg: Config,
+  db: Storage,
+  orders: Orders,
+  logout: (id: string, erase: boolean) => Promise<void>,
+  render: Renderer,
+  request = fetch,
+) {
+  const ai = assistant(cfg, request);
+  const destination = JSON.stringify(ai.destination);
+  const disclosures = new Map<
+    string,
+    { generation: string; expires: number }
+  >();
+  const active = new Map<string, Binding>();
+  const prompts = new Map<
+    string,
+    { binding: Binding; field: string; code?: string }
+  >();
+  function reset(user: string) {
+    active.delete(user);
+    prompts.delete(user);
+  }
+  const sweep = () => {
+    ai.sweep();
+    for (const [id, entry] of disclosures)
+      if (entry.expires <= Date.now()) disclosures.delete(id);
+    for (const [user, b] of active) if (b.expires <= Date.now()) reset(user);
+  };
+  function flow(user: string) {
+    const api = orders({ sender: user, chat: user, private: true });
+    const owner = {
+      user_id: "tg-" + user,
+      provider: "chowdeck",
+      environment: cfg.CHOWDECK_ENV,
+    } as const;
+    type Repo = Parameters<Parameters<Storage["transaction"]>[1]>[0];
+    const tx = <T>(fn: (r: Repo) => Promise<T>) => db.transaction(owner, fn);
+    async function state() {
+      return tx(async (r) => {
+        const [auth] = await r.list("oauth_tokens");
+        const [session] = await r.list("conversation_sessions");
+        const enabled =
+          !!auth &&
+          !!destination &&
+          session?.ai_history_enc === destination &&
+          Number((await r.list("channel_users"))[0]?.ai_enabled) === 1;
+        return {
+          enabled,
+          generation: String(auth?.generation ?? ""),
+          s: JSON.parse(String(session?.menu_state_enc ?? "{}")) as State,
+        };
+      });
+    }
+    async function dispatch(
+      action: Action | { type: "natural"; text: string },
+      source?: Binding,
+      input?: string,
+    ): Promise<unknown> {
+      const { generation, s, enabled } = await state();
+      if (source)
+        valid(source.generation === generation && source.expires > Date.now());
+      async function show(
+        kind: string,
+        data: unknown,
+        card?: Card,
+        attempt?: string,
+      ) {
+        const actions = new Map<string, Action>();
+        const output = render({ kind, data }, (a) => {
+          if (
+            (a.type === "erase" && kind !== "delete") ||
+            ((a.type === "approve" || a.type === "cancel") && !card) ||
+            (a.type === "checkedNoOrder" && kind !== "recovery")
+          )
+            throw Error("Unexpected action");
+          const key = "ord:" + token();
+          actions.set(key, structuredClone(a));
+          return key;
+        });
+        const sent = await bot.api.sendMessage(user, output.text, {
+          reply_markup: output.reply_markup,
+          protect_content: true,
+        });
+        const binding = {
+          generation,
+          message: sent.message_id,
+          actions,
+          expires: card?.expires ?? Date.now() + 300000,
+          card,
+          attempt,
+          cart: kind === "cart" && data !== null ? cart.parse(data) : undefined,
+        };
+        active.set(user, binding);
+        return binding;
+      }
+      async function deliver(card: Card) {
+        return String(
+          (
+            await show(
+              card.kind,
+              { ...card.details, expires: card.expires },
+              card,
+            )
+          ).message,
+        );
+      }
+      async function save() {
+        await api.invalidate();
+        await tx(async (r) => {
+          valid(
+            await r.update(
+              "conversation_sessions",
+              {},
+              { menu_state_enc: JSON.stringify(s), updated_at: Date.now() },
+            ),
+          );
+        });
+      }
+      const vendor = () => identifier.parse(s.vendor);
+      const address = () => identifier.parse(s.address);
+      const displayCart = async () => {
+        if (s.vendor === undefined) return null;
+        const raw = await api.read("get_cart", { vendor_id: vendor() });
+        if (raw === null) return null;
+        const c = cart.parse(raw);
+        valid(c.vendor_id === vendor() && c.address_id === address());
+        money(c.total, c.currency);
+        return c;
+      };
+      const getCart = async () => {
+        const c = await displayCart();
+        if (!c?.items.length) throw Error("Cart is empty");
+        return c;
+      };
+      async function search(query: string, page = 0) {
+        const hits = await api.read("search_restaurants", {
+          query: z.string().trim().min(1).max(200).parse(query),
+          address_id: address(),
+        });
+        if (!Array.isArray(hits)) throw Error("Invalid search");
+        valid(
+          Number.isSafeInteger(page) &&
+            page >= 0 &&
+            (page === 0 || page * 5 < hits.length),
+        );
+        s.query = query;
+        await save();
+        await show("results", {
+          page,
+          total: hits.length,
+          results: hits.slice(page * 5, page * 5 + 5),
+        });
+      }
+      async function options() {
+        const unresolved = await api.unresolved();
+        if (unresolved)
+          return show("recovery", unresolved, undefined, unresolved.attempt);
+        const c = await getCart();
+        const amount = c.total + (s.tip ?? 0);
+        money(amount, c.currency);
+        return show("payments", {
+          cart: c,
+          tip: s.tip,
+          codes: s.codes,
+          options: await api.read("get_payment_options", {
+            currency: c.currency,
+            amount,
+          }),
+        });
+      }
+      async function history() {
+        return tx(async (r) =>
+          (await r.list("orders")).filter(
+            (row) =>
+              generation &&
+              JSON.parse(String(row.cart_snapshot_enc)).generation ===
+                generation,
+          ),
+        );
+      }
+      async function track() {
+        const unknown = await api.unresolved();
+        if (unknown)
+          return show("recovery", unknown, undefined, unknown.attempt);
+        const rows = await history();
+        return show(
+          "orders",
+          rows.map((r) => ({
+            key: r.id,
+            vendor: r.vendor_name,
+            status: r.fulfillment_status,
+            payment: r.payment_status,
+          })),
+        );
+      }
+      async function edit(items: Item[], notes: Args = {}, create = false) {
+        const checked = z.array(item).min(1).max(100).parse(items);
+        if (create) valid(checked.every((i) => i.quantity > 0));
+        const data = await api.edit(create ? "create_cart" : "update_cart", {
+          vendor_id: vendor(),
+          address_id: address(),
+          items: checked,
+          ...notes,
+        });
+        await show("cart", data);
+      }
+      if (action.type === "natural") {
+        if (!enabled) return;
+        if (await api.unresolved()) return track();
+        const plan = await ai
+          .plan(user, action.text, s.address, api.read)
+          .catch(() => null);
+        const current = await state();
+        if (
+          !current.enabled ||
+          generation !== current.generation ||
+          current.s.address !== s.address
+        )
+          return;
+        if (!plan)
+          return show("aiFallback", {
+            commands: ["/address", "/search", "/cart", "/checkout"],
+          });
+        if (s.vendor !== plan.vendor) {
+          s.vendor = plan.vendor;
+          s.codes = [];
+          s.tip = 0;
+          await save();
+        }
+        if (!plan.item) return show("menu", plan.menu);
+        return dispatch({ type: "add", item: plan.item });
+      }
+      if (action.type === "command") {
+        switch (action.name) {
+          case "address":
+            if (input) {
+              s.session = token();
+              await save();
+              return show(
+                "suggestions",
+                await api.read("search_addresses", {
+                  query: z.string().trim().min(1).max(200).parse(input),
+                  session_token: s.session,
+                }),
+              );
+            }
+            return show("addresses", await api.read("get_saved_addresses", {}));
+          case "search":
+            return input ? search(input) : ask("search");
+          case "cart":
+            return show("cart", await displayCart());
+          case "checkout":
+            return options();
+          case "vouchers": {
+            const { currency } = await getCart();
+            return show("vouchers", {
+              currency,
+              offers: await api.read("discover_vouchers", {
+                currency,
+                vendor_id: vendor(),
+              }),
+              balances: await api.read("get_voucher_balances", { currency }),
+            });
+          }
+          case "track":
+            return track();
+          case "reorder":
+            return show(
+              "history",
+              (await history()).map((r) => ({
+                key: r.id,
+                vendor: r.vendor_name,
+                total: r.total_minor,
+                currency: r.currency,
+              })),
+            );
+          case "delete_data":
+            return show("delete", { deferred: !!(await api.unresolved()) });
+          case "ai": {
+            const disclosure = disclosures.get(user);
+            const optIn =
+              input === "on" &&
+              !!generation &&
+              !!destination &&
+              disclosure?.generation === generation &&
+              disclosure.expires > Date.now();
+            if (input === "off" || optIn) {
+              disclosures.delete(user);
+              await tx(async (r) => {
+                await r.update(
+                  "channel_users",
+                  {},
+                  { ai_enabled: Number(optIn) },
+                );
+                const fields = {
+                  ai_history_enc: optIn ? destination : null,
+                  updated_at: Date.now(),
+                };
+                if ((await r.list("conversation_sessions")).length)
+                  await r.update("conversation_sessions", {}, fields);
+                else if (optIn)
+                  await r.insert("conversation_sessions", {
+                    ...fields,
+                    revision: 0,
+                  });
+              });
+            }
+            if (
+              generation &&
+              ai.destination &&
+              !optIn &&
+              !enabled &&
+              input !== "off"
+            ) {
+              const { model, endpoint } = ai.destination;
+              await bot.api.sendMessage(
+                user,
+                `AI would send filtered catalog labels, prices and matching food terms to ${model} at ${endpoint}. Use /ai on within five minutes to consent.`,
+                {
+                  protect_content: true,
+                  link_preview_options: { is_disabled: true },
+                },
+              );
+            }
+            const sent = await show("ai", {
+              available: !!destination,
+              linked: !!generation,
+              ...ai.destination,
+              enabled: input === "off" ? false : optIn || enabled,
+              requiresConsent:
+                !!destination && !optIn && !enabled && input !== "off",
+            });
+            if (generation && destination && !optIn && input !== "off")
+              disclosures.set(user, { generation, expires: sent.expires });
+            return sent;
+          }
+        }
+      }
+      async function ask(field: string, code?: string, question?: string) {
+        const binding = await show(
+          "prompt",
+          { field, question },
+          undefined,
+          source?.attempt,
+        );
+        prompts.set(user, { binding, field, code });
+      }
+      switch (action.type) {
+        case "selectAddress": {
+          const addresses = await api.read("get_saved_addresses", {});
+          valid(
+            Array.isArray(addresses) &&
+              addresses.some((a) => a.id === action.id),
+          );
+          Object.assign(s, {
+            address: identifier.parse(action.id),
+            vendor: undefined,
+            codes: [],
+            tip: 0,
+          });
+          await save();
+          return show("selected", { address: s.address });
+        }
+        case "resolve":
+          return show(
+            "resolved",
+            await api.read("resolve_address", {
+              place_id: action.place_id,
+              session_token: s.session,
+            }),
+          );
+        case "address":
+          return api.address(action.fields, deliver);
+        case "page":
+          return search(s.query ?? "", action.page);
+        case "vendor":
+        case "category": {
+          if (action.type === "vendor" && s.vendor !== action.id) {
+            s.vendor = identifier.parse(action.id);
+            s.tip = 0;
+            s.codes = [];
+            await save();
+          }
+          return show(
+            "menu",
+            await api.read("get_restaurant_menu", {
+              vendor_id: vendor(),
+              ...(action.type === "category"
+                ? { menu_category_id: identifier.parse(action.id) }
+                : {}),
+            }),
+          );
+        }
+        case "add": {
+          const raw = await api.read("get_cart", { vendor_id: vendor() });
+          if (raw == null) return edit([action.item], {}, true);
+          const c = cart.parse(raw);
+          valid(c.address_id === address() && c.vendor_id === vendor());
+          return edit([...c.items, action.item], {
+            customer_vendor_note: c.customer_vendor_note,
+            customer_delivery_note: c.customer_delivery_note,
+          });
+        }
+        case "quantity": {
+          const c = await getCart();
+          valid(JSON.stringify(c) === JSON.stringify(source?.cart));
+          const entry = c.items[action.index];
+          if (!entry) throw Error("Missing item");
+          entry.quantity = action.quantity;
+          return edit(c.items, {
+            customer_vendor_note: c.customer_vendor_note,
+            customer_delivery_note: c.customer_delivery_note,
+          });
+        }
+        case "prompt": {
+          if (!input) return ask(action.field);
+          if (action.field === "address" || action.field === "search")
+            return dispatch(
+              { type: "command", name: action.field },
+              source,
+              input,
+            );
+          if (action.field === "tip") {
+            s.tip = amountFromText(input);
+            await save();
+            return options();
+          }
+          if (action.field === "order") {
+            if (!source?.attempt) throw Error("Missing attempt");
+            try {
+              await api.resolve(source.attempt, { order: input.trim() });
+            } catch (error) {
+              const unresolved = await api.unresolved();
+              if (!unresolved) throw error;
+              return show(
+                "recovery",
+                {
+                  ...unresolved,
+                  warning: "Order could not be verified. " + unresolved.warning,
+                },
+                undefined,
+                unresolved.attempt,
+              );
+            }
+            return track();
+          }
+          const c = await getCart();
+          return edit(c.items, {
+            customer_vendor_note: c.customer_vendor_note,
+            customer_delivery_note: c.customer_delivery_note,
+            [action.field === "vendorNote"
+              ? "customer_vendor_note"
+              : "customer_delivery_note"]: z.string().max(500).parse(input),
+          });
+        }
+        case "claim": {
+          if (action.question && !input)
+            return ask("answer", action.code, action.question);
+          const c = await getCart();
+          await api.voucher(action.code, c.currency, input);
+          return dispatch({ type: "command", name: "vouchers" });
+        }
+        case "apply":
+          s.codes = z
+            .array(z.string().min(1).max(100))
+            .max(10)
+            .parse(action.codes);
+          await save();
+          return options();
+        case "payment": {
+          await getCart();
+          return api.prepare(
+            vendor(),
+            {
+              payment_method: action.method,
+              ...(action.method === "card"
+                ? {
+                    payment_method_id: identifier.parse(action.card),
+                    split_payment_with_wallet: !!action.split,
+                  }
+                : {}),
+              tip: s.tip ?? 0,
+              promo_codes: s.codes ?? [],
+            },
+            deliver,
+          );
+        }
+        case "approve":
+        case "cancel": {
+          if (!source?.card) throw Error("Missing approval");
+          try {
+            await api.act(
+              source.card,
+              String(source.message),
+              action.type === "approve",
+            );
+          } catch (e) {
+            if (await api.unresolved()) return track();
+            throw e;
+          }
+          if (action.type === "cancel") return show("cancelled", {});
+          return source.card.kind === "checkout"
+            ? track()
+            : dispatch({ type: "command", name: "address" });
+        }
+        case "track": {
+          const details = await api.track(action.key, true);
+          const sent = await show("tracking", details);
+          if (!details.is_terminal)
+            await tx((r) =>
+              r.update(
+                "orders",
+                { id: action.key },
+                {
+                  tracker_chat_id: user,
+                  tracker_message_id: String(sent.message),
+                },
+              ),
+            );
+          return;
+        }
+        case "checkedNoOrder":
+          if (!source?.attempt) throw Error("Missing attempt");
+          await api.resolve(source.attempt, {
+            checkedNoOrder: true,
+            acceptDuplicateRisk: true,
+          });
+          return track();
+        case "reorder": {
+          const row = (await history()).find((r) => r.id === action.key);
+          if (!row) throw Error("Missing order");
+          const c = cart.parse(JSON.parse(String(row.cart_snapshot_enc)).cart);
+          const menu = await api.read("get_restaurant_menu", {
+            vendor_id: c.vendor_id,
+          });
+          const ids = new Set<number>();
+          function collect(value: unknown) {
+            if (!value || typeof value !== "object") return;
+            if ("item_id" in value && typeof value.item_id === "number")
+              ids.add(value.item_id);
+            for (const child of Object.values(value)) collect(child);
+          }
+          collect(menu);
+          valid(c.items.every((i) => ids.has(i.item_id)));
+          s.vendor = c.vendor_id;
+          s.address ??= c.address_id;
+          s.tip = 0;
+          s.codes = [];
+          await save();
+          await api.edit("create_cart", {
+            vendor_id: vendor(),
+            address_id: address(),
+            items: c.items,
+          });
+          return options();
+        }
+        case "erase":
+          await logout(user, true);
+          reset(user);
+          return show("deleted", {});
+      }
+    }
+    return dispatch;
+  }
+  for (const name of commands)
+    bot.command(name, async (ctx) => {
+      const user = String(ctx.chat.id);
+      sweep();
+      reset(user);
+      await flow(user)({ type: "command", name }, undefined, ctx.match.trim());
+    });
+  bot.callbackQuery(/^ord:[\w-]{22}$/, async (ctx) => {
+    const user = String(ctx.from.id);
+    const binding = active.get(user);
+    const action = binding?.actions.get(ctx.callbackQuery.data);
+    if (
+      !binding ||
+      !action ||
+      binding.message !== ctx.callbackQuery.message?.message_id
+    ) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+    reset(user);
+    await ctx.answerCallbackQuery();
+    await flow(user)(action, binding);
+  });
+  bot.on("message:text", async (ctx) => {
+    const user = String(ctx.chat.id);
+    const prompt = prompts.get(user);
+    sweep();
+    if (
+      !prompt &&
+      !ctx.message.reply_to_message &&
+      !ctx.message.text.startsWith("/") &&
+      !active.get(user)?.card
+    ) {
+      await flow(user)({ type: "natural", text: ctx.message.text.trim() });
+      return;
+    }
+    if (
+      !prompt ||
+      ctx.message.text.startsWith("/") ||
+      ctx.message.reply_to_message?.message_id !== prompt.binding.message
+    )
+      return;
+    reset(user);
+    const action: Action =
+      prompt.field === "answer"
+        ? { type: "claim", code: prompt.code!, question: "required" }
+        : {
+            type: "prompt",
+            field: prompt.field as Extract<Action, { type: "prompt" }>["field"],
+          };
+    await flow(user)(action, prompt.binding, ctx.message.text.trim());
+  });
+  return { reset, sweep };
+}

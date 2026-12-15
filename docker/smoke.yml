@@ -1,0 +1,14 @@
+# Test override only. Never include in a deployment.
+services:
+  bot:
+    env_file: !reset []
+    environment:
+      TELEGRAM_BOT_TOKEN: "12345:mock"
+      PUBLIC_BASE_URL: https://bot.example.org
+      NODE_OPTIONS: "--import=/app/smoke.mjs"
+    volumes:
+      - ./smoke.mjs:/app/smoke.mjs:ro
+    ports: !override ["127.0.0.1::3000"]
+    healthcheck:
+      interval: 3s
+    restart: "no"

@@ -1,0 +1,20 @@
+node_modules/
+.env
+.env.*
+!.env.example
+data/
+*.sqlite*
+*.db*
+*.log
+coverage/
+dist/
+backups/
+*.delvry-backup
+
+# Local planning and release notes
+IMPLEMENTATION_PLAN.md
+PHASE_3.md
+PHASE_4.md
+PHASE_5.md
+PHASE_6.md
+RELEASE.md
