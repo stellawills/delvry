@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { resolve } from "node:path";
 const nonempty = z.string().trim().min(1);
 const keys = z.record(
   z.string().regex(/^[\w-]+$/),
@@ -10,6 +11,7 @@ const keys = z.record(
 const schema = z
   .object({
     CHOWDECK_ENV: z.enum(["sandbox", "production"]).default("sandbox"),
+    CHOWDECK_LIVE_READ_ONLY: z.enum(["true", "false"]).default("false"),
     HTTP_HOST: z.enum(["127.0.0.1", "0.0.0.0"]).default("127.0.0.1"),
     DATABASE_TYPE: z.enum(["sqlite", "postgres", "mysql"]).default("sqlite"),
     SQLITE_PATH: nonempty.default("./data/delvry.sqlite"),
@@ -83,6 +85,23 @@ const schema = z
         message: "Invalid configuration",
       });
     const db = cfg.DATABASE_TYPE;
+    const live = cfg.CHOWDECK_ENV === "production";
+    if (live !== (cfg.CHOWDECK_LIVE_READ_ONLY === "true"))
+      invalid("CHOWDECK_LIVE_READ_ONLY");
+    if (live) {
+      if (cfg.TELEGRAM_ALLOWED_USER_IDS?.length !== 1)
+        invalid("TELEGRAM_ALLOWED_USER_IDS");
+      if (cfg.LLM_PROVIDER) invalid("LLM_PROVIDER");
+      if (db !== "sqlite") invalid("DATABASE_TYPE");
+      if (!cfg.ENCRYPTION_ACTIVE_KEY_ID) invalid("ENCRYPTION_ACTIVE_KEY_ID");
+    }
+    if (
+      db === "sqlite" &&
+      live !==
+        (resolve(cfg.SQLITE_PATH).toLowerCase() ===
+          resolve("data/live-readonly.sqlite").toLowerCase())
+    )
+      invalid("SQLITE_PATH");
     if (
       db === "sqlite"
         ? cfg.DATABASE_URL !== undefined

@@ -18,6 +18,13 @@ export function oauth(db: Storage, cfg: Config, d: Discovery, request = fetch) {
   const locks = new Map<string, Promise<void>>();
   const clients = new Map<string, ReturnType<typeof client>>();
   const params = { client_id: d.cimd.client_id, resource: d.resource };
+  function checkGrant(scope: string) {
+    if (
+      cfg.CHOWDECK_ENV === "production" &&
+      scope.split(" ").some((s) => !d.scope.split(" ").includes(s))
+    )
+      throw Error("Unexpected live grant");
+  }
   function user(id: string) {
     const owner = {
       user_id: "tg-" + id,
@@ -54,6 +61,7 @@ export function oauth(db: Storage, cfg: Config, d: Discovery, request = fetch) {
     });
     if (!res.ok) throw Error("Token exchange failed");
     const t = tokens.parse(await res.json());
+    checkGrant(t.scope ?? scope);
     return {
       access_token_enc: t.access_token,
       refresh_token_enc: t.refresh_token,
@@ -254,6 +262,7 @@ export function oauth(db: Storage, cfg: Config, d: Discovery, request = fetch) {
     return locked(async () => {
       const [row] = await run((r) => r.list("oauth_tokens"));
       if (!row) throw new LoginRequired("Login required");
+      checkGrant(String(row.scopes));
       const filter = { generation: String(row.generation) };
       if (
         Number(row.access_expires_at) <= Date.now() + 30000 ||

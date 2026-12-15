@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
-import type { Bot, InlineKeyboard } from "grammy";
+import { GrammyError, type Bot, type InlineKeyboard } from "grammy";
 import type { Storage, ordering } from "../../core/ordering.js";
 import type { Config } from "../../storage/types.js";
 import type { Args } from "../../providers/chowdeck.js";
@@ -61,12 +61,14 @@ export type Action =
     }
   | { type: "approve" | "cancel" | "erase" | "checkedNoOrder" }
   | { type: "reorder" | "track"; key: string }
-  | { type: "command"; name: Command };
+  | { type: "command"; name: Command; input?: string };
 function amountFromText(input: string) {
   valid(/^\d+$/.test(input));
   return z.number().int().nonnegative().parse(Number(input));
 }
 const commands = [
+  "home",
+  "menu",
   "address",
   "search",
   "cart",
@@ -171,6 +173,7 @@ export function registerOrdering(
         data: unknown,
         card?: Card,
         attempt?: string,
+        editMessageId?: number,
       ) {
         const actions = new Map<string, Action>();
         const output = render({ kind, data }, (a) => {
@@ -184,13 +187,40 @@ export function registerOrdering(
           actions.set(key, structuredClone(a));
           return key;
         });
-        const sent = await bot.api.sendMessage(user, output.text, {
-          reply_markup: output.reply_markup,
-          protect_content: true,
-        });
+        const targetEdit =
+          editMessageId ?? (!card && source ? source.message : undefined);
+        let messageId: number;
+        if (targetEdit !== undefined) {
+          try {
+            await bot.api.editMessageText(user, targetEdit, output.text, {
+              reply_markup: output.reply_markup,
+            });
+            messageId = targetEdit;
+          } catch (error) {
+            if (
+              error instanceof GrammyError &&
+              error.error_code === 400 &&
+              error.description.includes("message is not modified")
+            ) {
+              messageId = targetEdit;
+            } else {
+              const sent = await bot.api.sendMessage(user, output.text, {
+                reply_markup: output.reply_markup,
+                protect_content: true,
+              });
+              messageId = sent.message_id;
+            }
+          }
+        } else {
+          const sent = await bot.api.sendMessage(user, output.text, {
+            reply_markup: output.reply_markup,
+            protect_content: true,
+          });
+          messageId = sent.message_id;
+        }
         const binding = {
           generation,
-          message: sent.message_id,
+          message: messageId,
           actions,
           expires: card?.expires ?? Date.now() + 300000,
           card,
@@ -338,22 +368,33 @@ export function registerOrdering(
         return dispatch({ type: "add", item: plan.item });
       }
       if (action.type === "command") {
+        const arg = input ?? action.input ?? "";
         switch (action.name) {
+          case "home":
+          case "menu":
+            return show("home", {
+              linked: !!generation,
+              address: s.address,
+              vendor: s.vendor,
+              aiAvailable: !!destination,
+              aiEnabled: enabled,
+              hasUnresolved: !!(await api.unresolved()),
+            });
           case "address":
-            if (input) {
+            if (arg) {
               s.session = token();
               await save();
               return show(
                 "suggestions",
                 await api.read("search_addresses", {
-                  query: z.string().trim().min(1).max(200).parse(input),
+                  query: z.string().trim().min(1).max(200).parse(arg),
                   session_token: s.session,
                 }),
               );
             }
             return show("addresses", await api.read("get_saved_addresses", {}));
           case "search":
-            return input ? search(input) : ask("search");
+            return arg ? search(arg) : ask("search");
           case "cart":
             return show("cart", await displayCart());
           case "checkout":
@@ -386,12 +427,12 @@ export function registerOrdering(
           case "ai": {
             const disclosure = disclosures.get(user);
             const optIn =
-              input === "on" &&
+              arg === "on" &&
               !!generation &&
               !!destination &&
               disclosure?.generation === generation &&
               disclosure.expires > Date.now();
-            if (input === "off" || optIn) {
+            if (arg === "off" || optIn) {
               disclosures.delete(user);
               await tx(async (r) => {
                 await r.update(
@@ -417,12 +458,12 @@ export function registerOrdering(
               ai.destination &&
               !optIn &&
               !enabled &&
-              input !== "off"
+              arg !== "off"
             ) {
               const { model, endpoint } = ai.destination;
               await bot.api.sendMessage(
                 user,
-                `AI would send filtered catalog labels, prices and matching food terms to ${model} at ${endpoint}. Use /ai on within five minutes to consent.`,
+                `🔐 AI Disclosure: filtered catalog labels, prices, and food keywords will be sent to ${model} at ${endpoint}. Confirm within 5 minutes using the button below.`,
                 {
                   protect_content: true,
                   link_preview_options: { is_disabled: true },
@@ -433,11 +474,11 @@ export function registerOrdering(
               available: !!destination,
               linked: !!generation,
               ...ai.destination,
-              enabled: input === "off" ? false : optIn || enabled,
+              enabled: arg === "off" ? false : optIn || enabled,
               requiresConsent:
-                !!destination && !optIn && !enabled && input !== "off",
+                !!destination && !optIn && !enabled && arg !== "off",
             });
-            if (generation && destination && !optIn && input !== "off")
+            if (generation && destination && !optIn && arg !== "off")
               disclosures.set(user, { generation, expires: sent.expires });
             return sent;
           }
@@ -565,7 +606,7 @@ export function registerOrdering(
             return ask("answer", action.code, action.question);
           const c = await getCart();
           await api.voucher(action.code, c.currency, input);
-          return dispatch({ type: "command", name: "vouchers" });
+          return dispatch({ type: "command", name: "vouchers" }, source);
         }
         case "apply":
           s.codes = z
@@ -605,10 +646,11 @@ export function registerOrdering(
             if (await api.unresolved()) return track();
             throw e;
           }
-          if (action.type === "cancel") return show("cancelled", {});
+          if (action.type === "cancel")
+            return show("cancelled", {}, undefined, undefined, source.message);
           return source.card.kind === "checkout"
             ? track()
-            : dispatch({ type: "command", name: "address" });
+            : dispatch({ type: "command", name: "address" }, source);
         }
         case "track": {
           const details = await api.track(action.key, true);
@@ -721,5 +763,85 @@ export function registerOrdering(
           };
     await flow(user)(action, prompt.binding, ctx.message.text.trim());
   });
-  return { reset, sweep };
+  async function home(user: string, editMessageId?: number) {
+    sweep();
+    reset(user);
+    const api = orders({ sender: user, chat: user, private: true });
+    const owner = {
+      user_id: "tg-" + user,
+      provider: "chowdeck",
+      environment: cfg.CHOWDECK_ENV,
+    } as const;
+    const { generation, s, enabled } = await db.transaction(
+      owner,
+      async (r) => {
+        const [auth] = await r.list("oauth_tokens");
+        const [session] = await r.list("conversation_sessions");
+        const isEnabled =
+          !!auth &&
+          !!destination &&
+          session?.ai_history_enc === destination &&
+          Number((await r.list("channel_users"))[0]?.ai_enabled) === 1;
+        return {
+          enabled: isEnabled,
+          generation: String(auth?.generation ?? ""),
+          s: JSON.parse(String(session?.menu_state_enc ?? "{}")) as State,
+        };
+      },
+    );
+    const actions = new Map<string, Action>();
+    const output = render(
+      {
+        kind: "home",
+        data: {
+          linked: !!generation,
+          address: s.address,
+          vendor: s.vendor,
+          aiAvailable: !!destination,
+          aiEnabled: enabled,
+          hasUnresolved: !!(await api.unresolved()),
+        },
+      },
+      (a) => {
+        if (
+          a.type === "erase" ||
+          a.type === "approve" ||
+          a.type === "cancel" ||
+          a.type === "checkedNoOrder"
+        )
+          throw Error("Unexpected action");
+        const key = "ord:" + token();
+        actions.set(key, structuredClone(a));
+        return key;
+      },
+    );
+    let messageId: number;
+    if (editMessageId !== undefined) {
+      try {
+        await bot.api.editMessageText(user, editMessageId, output.text, {
+          reply_markup: output.reply_markup,
+        });
+        messageId = editMessageId;
+      } catch {
+        const sent = await bot.api.sendMessage(user, output.text, {
+          reply_markup: output.reply_markup,
+          protect_content: true,
+        });
+        messageId = sent.message_id;
+      }
+    } else {
+      const sent = await bot.api.sendMessage(user, output.text, {
+        reply_markup: output.reply_markup,
+        protect_content: true,
+      });
+      messageId = sent.message_id;
+    }
+    active.set(user, {
+      generation,
+      message: messageId,
+      actions,
+      expires: Date.now() + 300000,
+    });
+  }
+  return { reset, sweep, home };
 }

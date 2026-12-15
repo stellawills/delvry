@@ -57,6 +57,13 @@ async function response(res: Response, id: string) {
     await reader.cancel().catch(() => {});
   }
 }
+const liveReads = new Set([
+  "get_saved_addresses",
+  "search_restaurants",
+  "get_restaurant_menu",
+  "get_order_status",
+  "get_order_timeline",
+]);
 // SDK schemas with single-dispatch HTTP. Only explicit read operations may retry.
 export function transport(
   resource: string,
@@ -65,6 +72,19 @@ export function transport(
   revision: () => string,
 ) {
   return async function send(method: string, params: object) {
+    if (
+      resource !== "https://console-api.chowdeck.com/mcp" &&
+      !["initialize", "notifications/initialized", "tools/list"].includes(
+        method,
+      ) &&
+      !(
+        method === "tools/call" &&
+        "name" in params &&
+        typeof params.name === "string" &&
+        liveReads.has(params.name)
+      )
+    )
+      throw Error("Read-only MCP connection");
     const version = revision();
     const read =
       method === "tools/list" ||

@@ -5,8 +5,9 @@ import type { Action, Renderer } from "./commands.js";
 
 type RecordLike = Record<string, unknown>;
 
+const DIVIDER = "━━━━━━━━━━━━━━";
 const MAX_TEXT_LENGTH = 4000;
-const MAX_LABEL_LENGTH = 48;
+const MAX_LABEL_LENGTH = 44;
 const MAX_LIST_BUTTONS = 20;
 const MAX_CATEGORY_BUTTONS = 12;
 const PAGE_SIZE = 5;
@@ -85,11 +86,22 @@ function formatExpiry(expires: unknown): string | undefined {
   const mins = Math.floor(remainingSec / 60);
   const secs = remainingSec % 60;
   const rel = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-  return `${iso} UTC (~${rel} left)`;
+  return `~${rel} left (${iso} UTC)`;
 }
 
 function formatKeyLabel(key: string): string {
   return key.replace(/[_-]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function addressIcon(entry: RecordLike): string {
+  const tag = (
+    asString(entry.tag) ??
+    asString(entry.pretty_name) ??
+    ""
+  ).toLowerCase();
+  if (tag.includes("home") || tag.includes("house")) return "🏠";
+  if (tag.includes("office") || tag.includes("work")) return "🏢";
+  return "📍";
 }
 
 function describeAddress(entry: RecordLike): string {
@@ -238,7 +250,7 @@ function buildMenuItemVariants(
     return {
       variants: [
         {
-          buttonLabel: label(`+ Add ${name}`),
+          buttonLabel: label(`➕ Add ${name}`),
           action: { type: "add", item: baseItem },
         },
       ],
@@ -253,7 +265,7 @@ function buildMenuItemVariants(
     const group = requiredGroups[0]!;
     return {
       variants: group.options.map((opt) => ({
-        buttonLabel: label(`+ ${name} (${opt.name})`),
+        buttonLabel: label(`➕ ${name} · ${opt.name}`),
         action: {
           type: "add",
           item: {
@@ -264,7 +276,7 @@ function buildMenuItemVariants(
           },
         },
       })),
-      modifierSummary: `Options: ${group.options.map((o) => o.name).join(", ")}`,
+      modifierSummary: `Choices: ${group.options.map((o) => o.name).join(" · ")}`,
     };
   }
 
@@ -299,7 +311,7 @@ function buildMenuItemVariants(
     variants: [
       {
         buttonLabel: label(
-          chosenNames ? `+ ${name} (${chosenNames})` : `+ Add ${name}`,
+          chosenNames ? `➕ ${name} · ${chosenNames}` : `➕ Add ${name}`,
         ),
         action: {
           type: "add",
@@ -318,6 +330,68 @@ function buildMenuItemVariants(
   };
 }
 
+function formatItemModifiers(rawModifiers: unknown): string | undefined {
+  if (!Array.isArray(rawModifiers) || rawModifiers.length === 0)
+    return undefined;
+  const parts: string[] = [];
+  for (const mod of rawModifiers) {
+    if (!isRecord(mod)) continue;
+    const modName =
+      asString(mod.name) ??
+      asString(mod.title) ??
+      (asPositiveInt(mod.id) ? `#${String(mod.id)}` : undefined);
+    if (!modName) continue;
+    const qty = asPositiveInt(mod.quantity);
+    parts.push(qty && qty > 1 ? `${modName} ×${qty}` : modName);
+  }
+  return parts.length > 0 ? parts.join(", ") : undefined;
+}
+
+function renderHome(data: unknown, bind: Parameters<Renderer>[1]) {
+  const record = isRecord(data) ? data : {};
+  const linked = record.linked !== false;
+  const addressId = asPositiveInt(record.address);
+  const aiAvailable = Boolean(record.aiAvailable);
+  const aiEnabled = Boolean(record.aiEnabled);
+  const hasUnresolved = Boolean(record.hasUnresolved);
+
+  const lines = [
+    "🍽️ delvry — Chowdeck Menu",
+    DIVIDER,
+    linked ? "✅ Account: Connected" : "🔒 Account: Not connected",
+    addressId
+      ? `📍 Delivery address: Selected (#${addressId})`
+      : "📍 Delivery address: Tap Addresses to pick one",
+    aiAvailable
+      ? `✨ AI Assistant: ${aiEnabled ? "Enabled" : "Off"}`
+      : "✨ AI Assistant: Command mode",
+  ];
+  if (hasUnresolved) {
+    lines.push(
+      "",
+      "⚠️ You have an unresolved checkout — tap Track Orders to review.",
+    );
+  }
+  lines.push("", "Tap a button below to browse and order:");
+
+  const kb = new InlineKeyboard()
+    .text("📍 Addresses", bind({ type: "command", name: "address" }))
+    .text("🔍 Search Food", bind({ type: "prompt", field: "search" }))
+    .row()
+    .text("🛒 My Cart", bind({ type: "command", name: "cart" }))
+    .text("🎟️ Vouchers", bind({ type: "command", name: "vouchers" }))
+    .row()
+    .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
+    .text("🛵 Track Orders", bind({ type: "command", name: "track" }))
+    .row()
+    .text("🔁 Reorder", bind({ type: "command", name: "reorder" }))
+    .text("✨ AI Mode", bind({ type: "command", name: "ai" }))
+    .row()
+    .text("🗑️ Delete Data", bind({ type: "command", name: "delete_data" }));
+
+  return { text: clamp(lines.join("\n")), reply_markup: kb };
+}
+
 function renderAddresses(data: unknown, bind: Parameters<Renderer>[1]) {
   const list = extractArray(data, [
     "addresses",
@@ -326,7 +400,7 @@ function renderAddresses(data: unknown, bind: Parameters<Renderer>[1]) {
     "data",
   ]);
   const kb = new InlineKeyboard();
-  const lines = ["Saved Delivery Addresses"];
+  const lines = ["📍 Saved Delivery Addresses", DIVIDER];
 
   let count = 0;
   for (const raw of list) {
@@ -334,18 +408,27 @@ function renderAddresses(data: unknown, bind: Parameters<Renderer>[1]) {
     const id = asPositiveInt(raw.id);
     if (!id) continue;
     count++;
+    const icon = addressIcon(raw);
     const desc = describeAddress(raw);
-    lines.push(`${count}. ${desc}`);
+    lines.push(`${icon} ${count}. ${desc}`);
     if (count <= MAX_LIST_BUTTONS) {
-      kb.text(label(desc), bind({ type: "selectAddress", id })).row();
+      kb.text(
+        label(`${icon} ${desc}`),
+        bind({ type: "selectAddress", id }),
+      ).row();
     }
   }
 
   if (count === 0) {
-    lines.push("", "No saved addresses found yet.");
+    lines.push("No saved addresses yet. Add one below to start ordering!");
+  } else {
+    lines.push("", "Tap an address to deliver there:");
   }
 
-  kb.text("+ Add Address", bind({ type: "prompt", field: "address" }));
+  kb.text("➕ Add Address", bind({ type: "prompt", field: "address" })).text(
+    "🏠 Home",
+    bind({ type: "command", name: "home" }),
+  );
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -358,7 +441,7 @@ function renderSuggestions(data: unknown, bind: Parameters<Renderer>[1]) {
     "data",
   ]);
   const kb = new InlineKeyboard();
-  const lines = ["Address Suggestions"];
+  const lines = ["🔎 Address Matches", DIVIDER];
 
   let count = 0;
   for (const raw of list) {
@@ -377,20 +460,25 @@ function renderSuggestions(data: unknown, bind: Parameters<Renderer>[1]) {
           .join(", "),
       ) ??
       placeId;
-    lines.push(`${count}. ${desc}`);
+    lines.push(`📍 ${count}. ${desc}`);
     if (count <= MAX_LIST_BUTTONS) {
-      kb.text(label(desc), bind({ type: "resolve", place_id: placeId })).row();
+      kb.text(
+        label(`📍 ${desc}`),
+        bind({ type: "resolve", place_id: placeId }),
+      ).row();
     }
   }
 
   if (count === 0) {
-    lines.push("", "No matching addresses found. Try a more specific search.");
+    lines.push(
+      "😕 No matching addresses found. Try a street name or nearby landmark.",
+    );
   }
 
-  kb.text("Search again", bind({ type: "prompt", field: "address" })).text(
-    "Saved addresses",
-    bind({ type: "command", name: "address" }),
-  );
+  kb.text("🔍 Search Again", bind({ type: "prompt", field: "address" }))
+    .text("📍 Saved", bind({ type: "command", name: "address" }))
+    .row()
+    .text("🏠 Home", bind({ type: "command", name: "home" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -398,46 +486,57 @@ function renderResolved(data: unknown, bind: Parameters<Renderer>[1]) {
   const fields = extractResolvedAddressFields(data);
   const kb = new InlineKeyboard();
   if (!fields) {
-    kb.text("Search again", bind({ type: "prompt", field: "address" })).text(
-      "Saved addresses",
-      bind({ type: "command", name: "address" }),
-    );
+    kb.text("🔍 Search Again", bind({ type: "prompt", field: "address" }))
+      .text("📍 Saved", bind({ type: "command", name: "address" }))
+      .row()
+      .text("🏠 Home", bind({ type: "command", name: "home" }));
     return {
-      text: "Could not resolve complete address details. Please try another address search.",
+      text: "😕 Could not resolve complete address details.\n\nTry another search with a street name or landmark.",
       reply_markup: kb,
     };
   }
 
   const lines = [
-    "Resolved Address",
-    "",
-    `Name: ${String(fields.pretty_name)}`,
-    `Street: ${String(fields.street)}`,
-    `City/State: ${String(fields.city)}, ${String(fields.state)}`,
-    `Country: ${String(fields.country)}`,
-    `Coordinates: ${String(fields.latitude)}, ${String(fields.longitude)}`,
+    "📌 Address Ready to Save",
+    DIVIDER,
+    `🏷️ Name: ${String(fields.pretty_name)}`,
+    `🛣️ Street: ${String(fields.street)}`,
+    `🏙️ City/State: ${String(fields.city)}, ${String(fields.state)}`,
+    `🌍 Country: ${String(fields.country)}`,
+    `🧭 Coordinates: ${String(fields.latitude)}, ${String(fields.longitude)}`,
   ];
-  if (fields.house_number) lines.push(`House: ${String(fields.house_number)}`);
-  if (fields.floor) lines.push(`Floor: ${String(fields.floor)}`);
-  if (fields.direction) lines.push(`Directions: ${String(fields.direction)}`);
-  if (fields.tag) lines.push(`Tag: ${String(fields.tag)}`);
+  if (fields.house_number)
+    lines.push(`🚪 House: ${String(fields.house_number)}`);
+  if (fields.floor) lines.push(`🏢 Floor: ${String(fields.floor)}`);
+  if (fields.direction)
+    lines.push(`🧭 Directions: ${String(fields.direction)}`);
+  if (fields.tag) lines.push(`🏷️ Tag: ${String(fields.tag)}`);
 
-  kb.text("Review & Save Address", bind({ type: "address", fields }))
+  kb.text("💾 Review & Save Address", bind({ type: "address", fields }))
     .row()
-    .text("Search again", bind({ type: "prompt", field: "address" }))
-    .text("Saved addresses", bind({ type: "command", name: "address" }));
+    .text("🔍 Search Again", bind({ type: "prompt", field: "address" }))
+    .text("🏠 Home", bind({ type: "command", name: "home" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
 function renderSelected(data: unknown, bind: Parameters<Renderer>[1]) {
   const addressId = isRecord(data) ? asPositiveInt(data.address) : undefined;
   const kb = new InlineKeyboard()
-    .text("Search restaurants", bind({ type: "prompt", field: "search" }))
-    .text("Change address", bind({ type: "command", name: "address" }));
+    .text("🔍 Search Food", bind({ type: "prompt", field: "search" }))
+    .text("🔁 Reorder", bind({ type: "command", name: "reorder" }))
+    .row()
+    .text("📍 Change Address", bind({ type: "command", name: "address" }))
+    .text("🏠 Home", bind({ type: "command", name: "home" }));
   return {
-    text: addressId
-      ? `Active delivery address set (#${addressId}). You can now search restaurants.`
-      : "Active delivery address updated. You can now search restaurants.",
+    text: [
+      "✅ Delivery Address Active",
+      DIVIDER,
+      addressId
+        ? `📍 Delivering to saved address #${addressId}.`
+        : "📍 Your delivery address is ready.",
+      "",
+      "What are you craving today?",
+    ].join("\n"),
     reply_markup: kb,
   };
 }
@@ -450,7 +549,8 @@ function renderResults(data: unknown, bind: Parameters<Renderer>[1]) {
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   const lines = [
-    `Restaurant Results (Page ${page + 1}/${totalPages}, ${total} total)`,
+    `🔍 Restaurants · Page ${page + 1}/${totalPages} (${total} found)`,
+    DIVIDER,
   ];
   const kb = new InlineKeyboard();
 
@@ -464,37 +564,37 @@ function renderResults(data: unknown, bind: Parameters<Renderer>[1]) {
       asString(raw.name) ?? asString(raw.vendor_name) ?? `Restaurant #${id}`;
     const meta: string[] = [];
     const rating = asFiniteNumber(raw.rating);
-    if (rating !== undefined) meta.push(`★ ${rating.toFixed(1)}`);
+    if (rating !== undefined) meta.push(`⭐ ${rating.toFixed(1)}`);
     const eta =
       asString(raw.eta) ??
       asString(raw.delivery_time) ??
       asString(raw.estimated_delivery_time);
-    if (eta) meta.push(eta);
+    if (eta) meta.push(`⏱️ ${eta}`);
     const fee = formatMoneySafe(raw.delivery_fee, raw.currency);
-    if (fee) meta.push(`Delivery ${fee}`);
-    if (raw.is_open === false) meta.push("Closed");
+    if (fee) meta.push(`🛵 ${fee}`);
+    if (raw.is_open === false) meta.push("🔴 Closed");
 
     const num = page * PAGE_SIZE + count;
-    lines.push(`${num}. ${name}${meta.length ? ` — ${meta.join(" · ")}` : ""}`);
-    kb.text(label(name), bind({ type: "vendor", id })).row();
+    lines.push(`${num}. 🍽️ ${name}`);
+    if (meta.length > 0) lines.push(`   ${meta.join(" · ")}`);
+    kb.text(label(`🍽️ ${name}`), bind({ type: "vendor", id })).row();
   }
 
   if (count === 0) {
-    lines.push("", "No restaurants matched your search.");
+    lines.push("😕 No restaurants matched that search.");
   }
 
   const hasPrev = page > 0;
   const hasNext = (page + 1) * PAGE_SIZE < total;
   if (hasPrev || hasNext) {
-    if (hasPrev) kb.text("◀ Previous", bind({ type: "page", page: page - 1 }));
-    if (hasNext) kb.text("Next ▶", bind({ type: "page", page: page + 1 }));
+    if (hasPrev) kb.text("⬅️ Prev", bind({ type: "page", page: page - 1 }));
+    if (hasNext) kb.text("Next ➡️", bind({ type: "page", page: page + 1 }));
     kb.row();
   }
 
-  kb.text("New search", bind({ type: "prompt", field: "search" })).text(
-    "View Cart",
-    bind({ type: "command", name: "cart" }),
-  );
+  kb.text("🔍 New Search", bind({ type: "prompt", field: "search" }))
+    .text("🛒 Cart", bind({ type: "command", name: "cart" }))
+    .text("🏠 Home", bind({ type: "command", name: "home" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -531,14 +631,19 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
     }
   }
 
-  const lines = [vendorName ? `Menu — ${vendorName}` : "Restaurant Menu"];
+  const lines = [
+    vendorName ? `📖 ${vendorName}` : "📖 Restaurant Menu",
+    DIVIDER,
+  ];
   const kb = new InlineKeyboard();
 
   if (categories.length > 0) {
-    lines.push("", "Categories available below:");
     let catBtns = 0;
     for (const cat of categories.slice(0, MAX_CATEGORY_BUTTONS)) {
-      kb.text(label(cat.name, 24), bind({ type: "category", id: cat.id }));
+      kb.text(
+        label(`🏷️ ${cat.name}`, 22),
+        bind({ type: "category", id: cat.id }),
+      );
       catBtns++;
       if (catBtns % 2 === 0) kb.row();
     }
@@ -564,14 +669,14 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
       rawItem.available === false || rawItem.in_stock === false;
 
     const { variants, modifierSummary } = unavailable
-      ? { variants: [], modifierSummary: "Unavailable" }
+      ? { variants: [], modifierSummary: "🚫 Sold out" }
       : buildMenuItemVariants(rawItem, itemId, name);
 
     lines.push(
-      `${shownItems}. ${name}${price ? ` — ${price}` : ""}${unavailable ? " (Unavailable)" : ""}`,
+      `${shownItems}. 🍲 ${name}${price ? ` — ${price}` : ""}${unavailable ? " (Sold out)" : ""}`,
     );
-    if (desc) lines.push(`   ${clamp(desc, 120)}`);
-    if (modifierSummary) lines.push(`   ${modifierSummary}`);
+    if (desc) lines.push(`   ${clamp(desc, 110)}`);
+    if (modifierSummary) lines.push(`   ↳ ${modifierSummary}`);
 
     for (const variant of variants) {
       if (totalButtons >= MAX_LIST_BUTTONS) break;
@@ -581,31 +686,13 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
   }
 
   if (shownItems === 0) {
-    lines.push("", "No menu items available in this view.");
+    lines.push("😕 No menu items available in this category.");
   }
 
-  kb.text("View Cart", bind({ type: "command", name: "cart" })).text(
-    "Checkout",
-    bind({ type: "command", name: "checkout" }),
-  );
+  kb.text("🛒 Cart", bind({ type: "command", name: "cart" }))
+    .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
+    .text("🏠 Home", bind({ type: "command", name: "home" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
-}
-
-function formatItemModifiers(rawModifiers: unknown): string | undefined {
-  if (!Array.isArray(rawModifiers) || rawModifiers.length === 0)
-    return undefined;
-  const parts: string[] = [];
-  for (const mod of rawModifiers) {
-    if (!isRecord(mod)) continue;
-    const modName =
-      asString(mod.name) ??
-      asString(mod.title) ??
-      (asPositiveInt(mod.id) ? `#${String(mod.id)}` : undefined);
-    if (!modName) continue;
-    const qty = asPositiveInt(mod.quantity);
-    parts.push(qty && qty > 1 ? `${modName} ×${qty}` : modName);
-  }
-  return parts.length > 0 ? parts.join(", ") : undefined;
 }
 
 function renderCart(data: unknown, bind: Parameters<Renderer>[1]) {
@@ -620,19 +707,26 @@ function renderCart(data: unknown, bind: Parameters<Renderer>[1]) {
 
   const lines = [
     vendorName
-      ? `Cart — ${vendorName}`
+      ? `🛒 Cart · ${vendorName}`
       : vendorId
-        ? `Cart — Vendor #${vendorId}`
-        : "Your Cart",
-    "",
+        ? `🛒 Cart · Vendor #${vendorId}`
+        : "🛒 Your Cart",
+    DIVIDER,
   ];
   const kb = new InlineKeyboard();
 
   if (items.length === 0) {
-    lines.push("Your cart is empty.");
-    kb.text("Search restaurants", bind({ type: "prompt", field: "search" }));
+    lines.push(
+      "Your cart is empty right now.",
+      "",
+      "Browse restaurants to add items:",
+    );
+    kb.text("🔍 Search Food", bind({ type: "prompt", field: "search" })).text(
+      "🏠 Home",
+      bind({ type: "command", name: "home" }),
+    );
     if (vendorId) {
-      kb.row().text("Back to Menu", bind({ type: "vendor", id: vendorId }));
+      kb.row().text("📖 Back to Menu", bind({ type: "vendor", id: vendorId }));
     }
     return { text: clamp(lines.join("\n")), reply_markup: kb };
   }
@@ -651,41 +745,45 @@ function renderCart(data: unknown, bind: Parameters<Renderer>[1]) {
     );
     const modText = formatItemModifiers(raw.modifiers);
     lines.push(
-      `${index + 1}. ${name} ×${qty}${itemPrice ? ` — ${itemPrice}` : ""}`,
+      `${index + 1}. 🍽️ ${name} ×${qty}${itemPrice ? ` — ${itemPrice}` : ""}`,
     );
-    if (modText) lines.push(`   Modifiers: ${modText}`);
+    if (modText) lines.push(`   ↳ ${modText}`);
     if (index < MAX_LIST_BUTTONS) {
       if (qty > 1) {
         kb.text(
-          `${index + 1}. -`,
+          `${index + 1} · ➖`,
           bind({ type: "quantity", index, quantity: qty - 1 }),
         );
       }
       if (qty < 50) {
         kb.text(
-          `${index + 1}. +`,
+          `${index + 1} · ➕`,
           bind({ type: "quantity", index, quantity: qty + 1 }),
         );
       }
       kb.text(
-        `${index + 1}. Remove`,
+        `${index + 1} · 🗑️`,
         bind({ type: "quantity", index, quantity: 0 }),
       ).row();
     }
   });
 
-  if (vendorNote) lines.push("", `Vendor note: ${vendorNote}`);
-  if (deliveryNote) lines.push(`Delivery note: ${deliveryNote}`);
-  if (totalFormatted) lines.push("", `Subtotal: ${totalFormatted}`);
-
-  kb.text("Vendor note", bind({ type: "prompt", field: "vendorNote" }))
-    .text("Delivery note", bind({ type: "prompt", field: "deliveryNote" }))
-    .row()
-    .text("Vouchers", bind({ type: "command", name: "vouchers" }))
-    .text("Checkout", bind({ type: "command", name: "checkout" }));
-  if (vendorId) {
-    kb.row().text("Back to Menu", bind({ type: "vendor", id: vendorId }));
+  if (vendorNote) lines.push("", `📝 Vendor note: ${vendorNote}`);
+  if (deliveryNote) lines.push(`🛵 Delivery note: ${deliveryNote}`);
+  if (totalFormatted) {
+    lines.push("", DIVIDER, `💰 Subtotal: ${totalFormatted}`);
   }
+
+  kb.text("📝 Vendor Note", bind({ type: "prompt", field: "vendorNote" }))
+    .text("🛵 Delivery Note", bind({ type: "prompt", field: "deliveryNote" }))
+    .row()
+    .text("🎟️ Vouchers", bind({ type: "command", name: "vouchers" }))
+    .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
+    .row();
+  if (vendorId) {
+    kb.text("📖 Menu", bind({ type: "vendor", id: vendorId }));
+  }
+  kb.text("🏠 Home", bind({ type: "command", name: "home" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -699,12 +797,12 @@ function renderVouchers(data: unknown, bind: Parameters<Renderer>[1]) {
     "data",
   ]);
 
-  const lines = ["Vouchers"];
+  const lines = ["🎟️ Vouchers & Promos", DIVIDER];
   const kb = new InlineKeyboard();
   let offerCount = 0;
 
   if (offers.length > 0) {
-    lines.push("", "Available to claim:");
+    lines.push("🎁 Available to Claim:");
     for (const raw of offers) {
       if (!isRecord(raw)) continue;
       const code = asString(raw.code);
@@ -717,11 +815,11 @@ function renderVouchers(data: unknown, bind: Parameters<Renderer>[1]) {
       );
       const desc = asString(raw.description) ?? asString(raw.title);
       lines.push(
-        `• ${code}${amount ? ` (${amount})` : ""}${desc ? ` — ${desc}` : ""}${question ? " [Security question required]" : ""}`,
+        `• ${code}${amount ? ` (${amount})` : ""}${desc ? ` — ${desc}` : ""}${question ? " 🔐" : ""}`,
       );
       if (offerCount <= MAX_LIST_BUTTONS) {
         kb.text(
-          label(`Claim ${code}`),
+          label(`🎁 Claim ${code}`),
           bind({
             type: "claim",
             code,
@@ -734,7 +832,8 @@ function renderVouchers(data: unknown, bind: Parameters<Renderer>[1]) {
 
   const balanceCodes: string[] = [];
   if (balances.length > 0) {
-    lines.push("", "Your claimed vouchers:");
+    if (offerCount > 0) lines.push("");
+    lines.push("✅ Ready to Apply:");
     for (const raw of balances) {
       if (!isRecord(raw)) continue;
       const code = asString(raw.code);
@@ -747,7 +846,7 @@ function renderVouchers(data: unknown, bind: Parameters<Renderer>[1]) {
       lines.push(`• ${code}${balance ? ` — ${balance}` : ""}`);
       if (balanceCodes.length <= MAX_LIST_BUTTONS) {
         kb.text(
-          label(`Apply ${code}`),
+          label(`✨ Apply ${code}`),
           bind({ type: "apply", codes: [code] }),
         ).row();
       }
@@ -756,69 +855,104 @@ function renderVouchers(data: unknown, bind: Parameters<Renderer>[1]) {
 
   if (balanceCodes.length > 1) {
     kb.text(
-      "Apply all claimed vouchers",
+      "✨ Apply All Vouchers",
       bind({ type: "apply", codes: balanceCodes.slice(0, 10) }),
     ).row();
   }
 
   if (offerCount === 0 && balanceCodes.length === 0) {
-    lines.push("", "No vouchers available right now.");
+    lines.push("No vouchers available right now.");
   } else {
-    kb.text("Clear applied vouchers", bind({ type: "apply", codes: [] })).row();
+    kb.text("🧹 Clear Vouchers", bind({ type: "apply", codes: [] })).row();
   }
 
-  kb.text("Back to Cart", bind({ type: "command", name: "cart" })).text(
-    "Checkout",
-    bind({ type: "command", name: "checkout" }),
-  );
+  kb.text("🛒 Cart", bind({ type: "command", name: "cart" }))
+    .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
+    .text("🏠 Home", bind({ type: "command", name: "home" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
-function renderPrompt(data: unknown) {
+function renderPrompt(data: unknown, bind: Parameters<Renderer>[1]) {
   const record = isRecord(data) ? data : {};
   const field = asString(record.field) ?? "";
   const question = asString(record.question);
 
   let text: string;
+  let backAction: Action = { type: "command", name: "home" };
+  let backLabel = "🏠 Cancel";
+
   switch (field) {
     case "address":
-      text =
-        "Reply directly to this message with the address or landmark you want to search for.";
+      text = [
+        "📍 Search Delivery Address",
+        DIVIDER,
+        "↩️ Reply directly to this message with your street, estate, or landmark.",
+      ].join("\n");
+      backAction = { type: "command", name: "address" };
+      backLabel = "⬅️ Back to Addresses";
       break;
     case "search":
-      text =
-        "Reply directly to this message with the food or restaurant name to search.";
+      text = [
+        "🔍 Search Food or Restaurants",
+        DIVIDER,
+        "↩️ Reply directly to this message with what you want to eat (e.g. Jollof, Burger, Shawarma).",
+      ].join("\n");
       break;
     case "vendorNote":
-      text =
-        "Reply directly to this message with your note for the restaurant.";
+      text = [
+        "📝 Restaurant Note",
+        DIVIDER,
+        "↩️ Reply directly to this message with your note for the kitchen.",
+      ].join("\n");
+      backAction = { type: "command", name: "cart" };
+      backLabel = "⬅️ Back to Cart";
       break;
     case "deliveryNote":
-      text =
-        "Reply directly to this message with delivery instructions for the rider.";
+      text = [
+        "🛵 Delivery Instructions",
+        DIVIDER,
+        "↩️ Reply directly to this message with gate code or directions for the rider.",
+      ].join("\n");
+      backAction = { type: "command", name: "cart" };
+      backLabel = "⬅️ Back to Cart";
       break;
     case "tip":
-      text =
-        "Reply directly to this message with your tip amount as integer minor units (e.g. 50000 for ₦500.00, 100 for GH₵1.00, 500 for CFA 500, or 0 for no tip).";
+      text = [
+        "💵 Set Rider Tip",
+        DIVIDER,
+        "↩️ Reply directly to this message with integer minor units:",
+        "• 50000 = ₦500.00 · 100 = GH₵1.00 · 500 = CFA 500 · 0 = no tip",
+      ].join("\n");
+      backAction = { type: "command", name: "checkout" };
+      backLabel = "⬅️ Back to Payment";
       break;
     case "order":
-      text =
-        "Reply directly to this message with the Chowdeck order ID from your order history so we can verify ownership and attach tracking.";
+      text = [
+        "🧾 Verify Order ID",
+        DIVIDER,
+        "↩️ Reply directly to this message with the Chowdeck order ID from your order history so we can verify ownership and attach live tracking.",
+      ].join("\n");
+      backAction = { type: "command", name: "track" };
+      backLabel = "⬅️ Back";
       break;
     case "answer":
       text = [
-        "Voucher Security Question",
+        "🔐 Voucher Security Question",
+        DIVIDER,
+        question ? `❓ ${question}` : "❓ Enter your security answer.",
         "",
-        question ? `Question: ${question}` : "Enter the security answer.",
-        "",
-        "Reply directly to this message with your answer. Your answer is sent only to claim the voucher and will not be echoed or stored.",
+        "↩️ Reply directly to this message with your answer. It is sent only to claim the voucher and is never echoed or stored.",
       ].join("\n");
+      backAction = { type: "command", name: "vouchers" };
+      backLabel = "⬅️ Back to Vouchers";
       break;
     default:
-      text = "Reply directly to this message with your input.";
+      text = "↩️ Reply directly to this message with your input.";
       break;
   }
-  return { text: clamp(text) };
+
+  const kb = new InlineKeyboard().text(backLabel, bind(backAction));
+  return { text: clamp(text), reply_markup: kb };
 }
 
 type PaymentOption =
@@ -946,45 +1080,48 @@ function renderPayments(data: unknown, bind: Parameters<Renderer>[1]) {
     : [];
   const items = Array.isArray(cartData.items) ? cartData.items : [];
 
-  const lines = ["Select Payment Method", ""];
+  const lines = ["💳 Choose Payment Method", DIVIDER];
   const vendorName = asString(cartData.vendor_name);
-  if (vendorName) lines.push(`Vendor: ${vendorName}`);
-  lines.push(`Items: ${items.length}`);
+  if (vendorName) lines.push(`🏪 ${vendorName} · ${items.length} item(s)`);
   const subtotalText = formatMoneySafe(cartTotal, currency);
-  if (subtotalText) lines.push(`Cart total: ${subtotalText}`);
+  if (subtotalText) lines.push(`🛒 Cart: ${subtotalText}`);
   const tipText = formatMoneySafe(tip, currency);
-  if (tip > 0 && tipText) lines.push(`Tip: ${tipText}`);
-  if (codes.length > 0) lines.push(`Vouchers: ${codes.join(", ")}`);
+  if (tip > 0 && tipText) lines.push(`💵 Tip: ${tipText}`);
+  if (codes.length > 0) lines.push(`🎟️ Vouchers: ${codes.join(", ")}`);
   const estTotal =
     cartTotal !== undefined
       ? formatMoneySafe(cartTotal + tip, currency)
       : undefined;
-  if (estTotal) lines.push(`Estimated total before quote: ${estTotal}`);
+  if (estTotal) lines.push(`📊 Est. before fees: ${estTotal}`);
 
   const options = extractPaymentOptions(record.options, currency);
   const kb = new InlineKeyboard();
   let eligibleCount = 0;
 
   if (options.length > 0) {
-    lines.push("", "Available payment options:");
+    lines.push("", "Select how to pay to preview your exact quote:");
     for (const opt of options) {
       if (opt.kind === "wallet") {
         lines.push(
-          `• ${opt.label}${opt.balance ? ` (${opt.balance})` : ""}${opt.eligible ? "" : " — Unavailable"}`,
+          `👛 ${opt.label}${opt.balance ? ` (${opt.balance})` : ""}${opt.eligible ? "" : " · Unavailable"}`,
         );
         if (opt.eligible) {
           eligibleCount++;
           kb.text(
-            label(`Pay with ${opt.label}`),
+            label(
+              opt.balance
+                ? `👛 Wallet (${opt.balance})`
+                : `👛 Pay with ${opt.label}`,
+            ),
             bind({ type: "payment", method: "wallet" }),
           ).row();
         }
       } else {
-        lines.push(`• ${opt.label}${opt.eligible ? "" : " — Unavailable"}`);
+        lines.push(`💳 ${opt.label}${opt.eligible ? "" : " · Unavailable"}`);
         if (opt.eligible) {
           eligibleCount++;
           kb.text(
-            label(`Pay with ${opt.label}`),
+            label(`💳 ${opt.label}`),
             bind({
               type: "payment",
               method: "card",
@@ -994,7 +1131,7 @@ function renderPayments(data: unknown, bind: Parameters<Renderer>[1]) {
           ).row();
           if (opt.canSplit) {
             kb.text(
-              label(`Split: Wallet + ${opt.label}`),
+              label(`⚡ Split: Wallet + ${opt.label}`),
               bind({
                 type: "payment",
                 method: "card",
@@ -1009,13 +1146,17 @@ function renderPayments(data: unknown, bind: Parameters<Renderer>[1]) {
   }
 
   if (eligibleCount === 0) {
-    lines.push("", "No eligible payment methods are available for this order.");
+    lines.push(
+      "",
+      "😕 No eligible payment methods are available for this order.",
+    );
   }
 
-  kb.text("Set Tip", bind({ type: "prompt", field: "tip" }))
-    .text("Vouchers", bind({ type: "command", name: "vouchers" }))
+  kb.text("💵 Set Tip", bind({ type: "prompt", field: "tip" }))
+    .text("🎟️ Vouchers", bind({ type: "command", name: "vouchers" }))
     .row()
-    .text("Back to Cart", bind({ type: "command", name: "cart" }));
+    .text("🛒 Cart", bind({ type: "command", name: "cart" }))
+    .text("🏠 Home", bind({ type: "command", name: "home" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -1031,19 +1172,19 @@ function renderCheckoutApproval(data: unknown, bind: Parameters<Renderer>[1]) {
   const paymentLabel = asString(record.payment) ?? "Selected payment method";
   const expiryText = formatExpiry(record.expires);
 
-  const lines = ["Checkout Summary — Confirm & Pay", ""];
+  const lines = ["🧾 Checkout Review — Confirm & Pay", DIVIDER];
   const vendorName = asString(cartData.vendor_name);
-  if (vendorName) lines.push(`Vendor: ${vendorName}`);
+  if (vendorName) lines.push(`🏪 ${vendorName}`);
   const addressLabel = isRecord(cartData.address)
     ? describeAddress(cartData.address)
     : asString(cartData.address);
-  if (addressLabel) lines.push(`Address: ${addressLabel}`);
+  if (addressLabel) lines.push(`📍 ${addressLabel}`);
   else if (cartData.address_id !== undefined)
-    lines.push(`Address ID: #${String(cartData.address_id)}`);
+    lines.push(`📍 Address #${String(cartData.address_id)}`);
 
   const items = Array.isArray(cartData.items) ? cartData.items : [];
   if (items.length > 0) {
-    lines.push("", "Items:");
+    lines.push("", "🍽️ Items:");
     items.forEach((raw, idx) => {
       if (!isRecord(raw)) return;
       const qty = asNonNegativeInt(raw.quantity) ?? 1;
@@ -1055,29 +1196,33 @@ function renderCheckoutApproval(data: unknown, bind: Parameters<Renderer>[1]) {
           : `Item #${idx + 1}`);
       lines.push(`${idx + 1}. ${name} ×${qty}`);
       const modText = formatItemModifiers(raw.modifiers);
-      if (modText) lines.push(`   Modifiers: ${modText}`);
+      if (modText) lines.push(`   ↳ ${modText}`);
     });
   }
 
   const vendorNote = asString(cartData.customer_vendor_note);
   const deliveryNote = asString(cartData.customer_delivery_note);
-  if (vendorNote) lines.push(`Vendor note: ${vendorNote}`);
-  if (deliveryNote) lines.push(`Delivery note: ${deliveryNote}`);
+  if (vendorNote) lines.push(`📝 Vendor note: ${vendorNote}`);
+  if (deliveryNote) lines.push(`🛵 Delivery note: ${deliveryNote}`);
 
   const breakdownLines: string[] = [];
   for (const [key, value] of Object.entries(amounts)) {
     if (key === "total") continue;
     const formatted = formatMoneySafe(value, currency);
-    if (formatted) breakdownLines.push(`${formatKeyLabel(key)}: ${formatted}`);
+    if (formatted)
+      breakdownLines.push(`• ${formatKeyLabel(key)}: ${formatted}`);
   }
   if (breakdownLines.length > 0) {
-    lines.push("", "Amounts:", ...breakdownLines);
+    lines.push("", "💵 Price Breakdown:", ...breakdownLines);
   }
 
-  lines.push("", `Total: ${totalText}`);
-  if (currency) lines.push(`Currency: ${currency}`);
-  lines.push(`Payment: ${paymentLabel}`);
-  if (expiryText) lines.push(`Quote expires: ${expiryText}`);
+  lines.push(
+    "",
+    DIVIDER,
+    `💰 TOTAL: ${totalText}${currency ? ` (${currency})` : ""}`,
+    `💳 Payment: ${paymentLabel}`,
+  );
+  if (expiryText) lines.push(`⏳ Quote expires: ${expiryText}`);
 
   const kb = new InlineKeyboard()
     .text("✅ Confirm & Pay", bind({ type: "approve" }))
@@ -1089,28 +1234,28 @@ function renderAddressApproval(data: unknown, bind: Parameters<Renderer>[1]) {
   const record = isRecord(data) ? data : {};
   const expiryText = formatExpiry(record.expires);
 
-  const lines = ["Confirm Saving Delivery Address", ""];
-  const pairs: Array<[string, unknown]> = [
-    ["Name", record.pretty_name],
-    ["Tag", record.tag],
-    ["Street", record.street],
-    ["House", record.house_number],
-    ["Floor", record.floor],
-    ["Directions", record.direction],
-    ["City", record.city],
-    ["State", record.state],
-    ["Country", record.country],
+  const lines = ["📍 Confirm Saving Address", DIVIDER];
+  const pairs: Array<[string, string, unknown]> = [
+    ["🏷️", "Name", record.pretty_name],
+    ["🔖", "Tag", record.tag],
+    ["🛣️", "Street", record.street],
+    ["🚪", "House", record.house_number],
+    ["🏢", "Floor", record.floor],
+    ["🧭", "Directions", record.direction],
+    ["🏙️", "City", record.city],
+    ["🗺️", "State", record.state],
+    ["🌍", "Country", record.country],
   ];
-  for (const [heading, val] of pairs) {
+  for (const [icon, heading, val] of pairs) {
     const str = asString(val);
-    if (str) lines.push(`${heading}: ${str}`);
+    if (str) lines.push(`${icon} ${heading}: ${str}`);
   }
   const lat = asFiniteNumber(record.latitude);
   const lng = asFiniteNumber(record.longitude);
   if (lat !== undefined && lng !== undefined) {
-    lines.push(`Coordinates: ${lat}, ${lng}`);
+    lines.push(`📌 Coordinates: ${lat}, ${lng}`);
   }
-  if (expiryText) lines.push("", `Expires: ${expiryText}`);
+  if (expiryText) lines.push("", `⏳ Expires: ${expiryText}`);
 
   const kb = new InlineKeyboard()
     .text("✅ Confirm & Save", bind({ type: "approve" }))
@@ -1120,7 +1265,7 @@ function renderAddressApproval(data: unknown, bind: Parameters<Renderer>[1]) {
 
 function renderOrders(data: unknown, bind: Parameters<Renderer>[1]) {
   const list = Array.isArray(data) ? data : [];
-  const lines = ["Your Orders"];
+  const lines = ["🛵 Your Orders", DIVIDER];
   const kb = new InlineKeyboard();
 
   let count = 0;
@@ -1132,25 +1277,31 @@ function renderOrders(data: unknown, bind: Parameters<Renderer>[1]) {
     const vendor = asString(raw.vendor) ?? "Order";
     const status = asString(raw.status) ?? "unknown";
     const payment = asString(raw.payment) ?? "pending";
-    lines.push(`${count}. ${vendor} — ${status} (Payment: ${payment})`);
+    const payIcon =
+      payment === "paid" ? "✅" : payment === "failed" ? "❌" : "⏳";
+    lines.push(
+      `${count}. 🍽️ ${vendor} — ${formatKeyLabel(status)} (${payIcon} ${payment})`,
+    );
     if (count <= MAX_LIST_BUTTONS) {
-      kb.text(
-        label(`Track: ${vendor} (${status})`),
-        bind({ type: "track", key }),
-      ).row();
+      kb.text(label(`🛵 Track: ${vendor}`), bind({ type: "track", key })).row();
     }
   }
 
   if (count === 0) {
-    lines.push("", "No orders found in this session.");
-    kb.text("Search restaurants", bind({ type: "prompt", field: "search" }));
+    lines.push("No active orders in this session yet.");
+    kb.text("🔍 Search Food", bind({ type: "prompt", field: "search" })).text(
+      "🏠 Home",
+      bind({ type: "command", name: "home" }),
+    );
+  } else {
+    kb.text("🏠 Home", bind({ type: "command", name: "home" }));
   }
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
 function renderHistory(data: unknown, bind: Parameters<Renderer>[1]) {
   const list = Array.isArray(data) ? data : [];
-  const lines = ["Past Orders — Reorder"];
+  const lines = ["🔁 Past Orders — 1-Tap Reorder", DIVIDER];
   const kb = new InlineKeyboard();
 
   let count = 0;
@@ -1161,20 +1312,36 @@ function renderHistory(data: unknown, bind: Parameters<Renderer>[1]) {
     count++;
     const vendor = asString(raw.vendor) ?? "Order";
     const total = formatMoneySafe(raw.total, raw.currency);
-    lines.push(`${count}. ${vendor}${total ? ` — ${total}` : ""}`);
+    lines.push(`${count}. 🍽️ ${vendor}${total ? ` — ${total}` : ""}`);
     if (count <= MAX_LIST_BUTTONS) {
       kb.text(
-        label(total ? `Reorder: ${vendor} (${total})` : `Reorder: ${vendor}`),
+        label(total ? `🔁 ${vendor} (${total})` : `🔁 Reorder ${vendor}`),
         bind({ type: "reorder", key }),
       ).row();
     }
   }
 
   if (count === 0) {
-    lines.push("", "No previous orders found to reorder.");
-    kb.text("Search restaurants", bind({ type: "prompt", field: "search" }));
+    lines.push("No previous orders found to reorder.");
+    kb.text("🔍 Search Food", bind({ type: "prompt", field: "search" })).text(
+      "🏠 Home",
+      bind({ type: "command", name: "home" }),
+    );
+  } else {
+    kb.text("🏠 Home", bind({ type: "command", name: "home" }));
   }
   return { text: clamp(lines.join("\n")), reply_markup: kb };
+}
+
+function trackingProgressBar(status: string): string {
+  const s = status.toLowerCase();
+  if (s.includes("cancel")) return "❌ Cancelled";
+  if (s.includes("deliver")) return "●━━●━━●━━● Delivered";
+  if (s.includes("transit") || s.includes("rider") || s.includes("pickup"))
+    return "●━━●━━●━━○ On the way";
+  if (s.includes("prepar") || s.includes("cook") || s.includes("accept"))
+    return "●━━●━━○━━○ Preparing";
+  return "●━━○━━○━━○ Order placed";
 }
 
 function renderTracking(data: unknown) {
@@ -1182,10 +1349,10 @@ function renderTracking(data: unknown) {
   const paymentRaw = asString(record.payment_status) ?? "pending";
   const paymentLabel =
     paymentRaw === "paid"
-      ? "Paid (verified)"
+      ? "✅ Paid (verified)"
       : paymentRaw === "failed"
-        ? "Failed"
-        : "Pending verification";
+        ? "❌ Failed"
+        : "⏳ Pending verification";
   const fulfillment = asString(record.fulfillment_status) ?? "unknown";
   const isTerminal = Boolean(record.is_terminal);
   const pin =
@@ -1193,15 +1360,27 @@ function renderTracking(data: unknown) {
       ? String(record.pin).trim()
       : "";
 
+  const header = fulfillment.toLowerCase().includes("cancel")
+    ? "❌ Order Cancelled"
+    : isTerminal
+      ? "✅ Order Completed"
+      : "🛵 Live Order Tracking (auto-updating)";
+
   const lines = [
-    isTerminal ? "Order Status (Completed)" : "Live Order Tracking",
+    header,
+    DIVIDER,
+    trackingProgressBar(fulfillment),
     "",
-    `Payment: ${paymentLabel}`,
-    `Order status: ${formatKeyLabel(fulfillment)}`,
+    `💳 Payment: ${paymentLabel}`,
+    `📦 Status: ${formatKeyLabel(fulfillment)}`,
   ];
 
   if (pin) {
-    lines.push("", `Private Delivery PIN (keep private): ${pin}`);
+    lines.push(
+      "",
+      `🔐 Private Delivery PIN: ${pin}`,
+      "   Keep this private — share only with your rider at handoff.",
+    );
   }
 
   if (Array.isArray(record.timeline)) {
@@ -1210,7 +1389,7 @@ function renderTracking(data: unknown) {
         isRecord(entry) && entry.time !== null && entry.time !== undefined,
     );
     if (events.length > 0) {
-      lines.push("", "Timeline:");
+      lines.push("", "📍 Timeline:");
       for (const event of events) {
         const time = asString(event.time) ?? String(event.time);
         const detail =
@@ -1220,7 +1399,7 @@ function renderTracking(data: unknown) {
           asString(event.description) ??
           asString(event.message) ??
           "Update";
-        lines.push(`• ${time} — ${detail}`);
+        lines.push(`✓ ${time} — ${detail}`);
       }
     }
   }
@@ -1241,63 +1420,83 @@ function renderRecovery(data: unknown, bind: Parameters<Renderer>[1]) {
 
   const lines = [
     "⚠️ Unresolved Checkout Attempt",
+    DIVIDER,
+    `📌 Status: ${status}`,
+    ...(orderId ? [`🧾 Recorded Order ID: ${orderId}`] : []),
     "",
-    `Status: ${status}`,
-    ...(orderId ? [`Recorded Order ID: ${orderId}`] : []),
+    `🚨 ${warning}`,
     "",
-    warning,
-    "",
-    "New checkouts are paused until this attempt is resolved. Please check your Chowdeck app order history or contact Chowdeck support first.",
+    "New checkouts are paused until resolved. Please check your Chowdeck app order history or support first:",
   ];
 
   const kb = new InlineKeyboard()
-    .text("Enter Order ID to verify", bind({ type: "prompt", field: "order" }))
+    .text(
+      "🔎 Enter Order ID to Verify",
+      bind({ type: "prompt", field: "order" }),
+    )
     .row();
 
   if (!orderId) {
     kb.text(
-      "I checked Chowdeck — No order placed",
+      "☑️ Checked Chowdeck — No Order Placed",
       bind({ type: "checkedNoOrder" }),
-    );
+    ).row();
   }
 
+  kb.text("🏠 Home", bind({ type: "command", name: "home" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
 function renderDelete(data: unknown, bind: Parameters<Renderer>[1]) {
   const deferred = isRecord(data) && Boolean(data.deferred);
   const lines = [
-    "Delete Your Local Data",
-    "",
-    "Confirming will erase your OAuth credentials, active session, pending approvals, and saved order history.",
+    "🗑️ Delete Local Data",
+    DIVIDER,
+    "Confirming will erase your OAuth credentials, active session, pending cards, and saved order history.",
   ];
   if (deferred) {
     lines.push(
       "",
-      "Note: You have an unresolved checkout attempt. To prevent accidental duplicate charges, minimal recovery records (your owner mapping, guarded attempt, and duplicate-charge guard) will be retained until that attempt is resolved, then removed automatically.",
+      "⚠️ Deferred recovery retention: You have an unresolved checkout attempt. Minimal recovery records (owner mapping, guarded attempt, and duplicate-charge guard) will be retained until resolved, then deleted automatically.",
     );
   }
-  const kb = new InlineKeyboard().text(
-    "Confirm Delete My Data",
-    bind({ type: "erase" }),
-  );
+  const kb = new InlineKeyboard()
+    .text("🗑️ Confirm Delete My Data", bind({ type: "erase" }))
+    .row()
+    .text("🏠 Keep My Data", bind({ type: "command", name: "home" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
-function renderDeleted() {
+function renderDeleted(bind: Parameters<Renderer>[1]) {
+  const kb = new InlineKeyboard().text(
+    "🏠 Home",
+    bind({ type: "command", name: "home" }),
+  );
   return {
-    text: "Your local data has been deleted. Any unresolved checkout recovery guard remains protected until resolved. Send /login anytime to reconnect.",
+    text: "✅ Your local data has been deleted.\n\nAny active unresolved checkout guard stays protected until resolved. Send /login anytime to reconnect.",
+    reply_markup: kb,
   };
 }
 
-function renderAi(data: unknown) {
+function renderAi(data: unknown, bind: Parameters<Renderer>[1]) {
   const record = isRecord(data) ? data : {};
   const available = Boolean(record.available);
+  const kb = new InlineKeyboard();
+
   if (!available) {
+    kb.text("🏠 Home", bind({ type: "command", name: "home" }));
     return {
-      text: "AI chat mode is not available. All ordering commands (/address, /search, /cart, /vouchers, /checkout, /track, /reorder) work directly without AI.",
+      text: [
+        "✨ AI Assistant",
+        DIVIDER,
+        "AI chat mode is not configured on this bot.",
+        "",
+        "Everything works directly via buttons — no AI key needed!",
+      ].join("\n"),
+      reply_markup: kb,
     };
   }
+
   const linked = record.linked !== false;
   const enabled = Boolean(record.enabled);
   const requiresConsent = Boolean(record.requiresConsent);
@@ -1305,57 +1504,83 @@ function renderAi(data: unknown) {
   const modelName = asString(record.model);
   const endpoint = asString(record.endpoint);
   const destinationLines: string[] = [];
-  if (provider) destinationLines.push(`Provider: ${provider}`);
-  if (modelName) destinationLines.push(`Model: ${modelName}`);
-  if (endpoint) destinationLines.push(`Endpoint: ${endpoint}`);
+  if (provider) destinationLines.push(`🤖 Provider: ${provider}`);
+  if (modelName) destinationLines.push(`🧠 Model: ${modelName}`);
+  if (endpoint) destinationLines.push(`🌐 Endpoint: ${endpoint}`);
 
   if (!linked) {
+    kb.text("🏠 Home", bind({ type: "command", name: "home" }));
     return {
       text: clamp(
         [
-          "AI Chat Mode",
-          "",
-          "Link your Chowdeck account with /login before enabling AI chat mode.",
+          "✨ AI Assistant",
+          DIVIDER,
+          "🔒 Link your Chowdeck account first (/login) before enabling AI chat mode.",
           ...(destinationLines.length > 0 ? ["", ...destinationLines] : []),
         ].join("\n"),
       ),
+      reply_markup: kb,
     };
   }
+
   if (enabled) {
+    kb.text(
+      "🛑 Turn AI Off",
+      bind({ type: "command", name: "ai", input: "off" }),
+    ).text("🏠 Home", bind({ type: "command", name: "home" }));
     return {
       text: clamp(
         [
-          "AI Chat Mode: Enabled",
-          ...(destinationLines.length > 0 ? ["", ...destinationLines] : []),
+          "✨ AI Assistant · Enabled",
+          DIVIDER,
+          ...(destinationLines.length > 0 ? destinationLines : []),
           "",
-          "Checkout confirmations and address saves still require your button tap. Send /ai off anytime to disable and clear AI state.",
+          '💬 Just type naturally (e.g. "find jollof" or "order 2 jollof rice").',
+          "🔒 Payments and address saves still require your button tap.",
         ].join("\n"),
       ),
+      reply_markup: kb,
     };
   }
+
   if (requiresConsent) {
+    kb.text(
+      "✅ Confirm & Enable AI",
+      bind({ type: "command", name: "ai", input: "on" }),
+    )
+      .row()
+      .text("🏠 Not Now — Back Home", bind({ type: "command", name: "home" }));
     return {
       text: clamp(
         [
-          "AI Chat Mode — Opt-In Disclosure",
-          ...(destinationLines.length > 0 ? ["", ...destinationLines] : []),
+          "✨ AI Assistant — Privacy Disclosure",
+          DIVIDER,
+          ...(destinationLines.length > 0 ? destinationLines : []),
           "",
-          "Enabling AI sends only filtered food keywords and opaque restaurant/menu choices to the configured model above. Addresses, payment details, voucher answers, and delivery PINs are excluded, and final approvals always require your button tap.",
+          "🔒 Only filtered food keywords and opaque restaurant/menu choices are sent. Addresses, payment details, voucher answers, and delivery PINs stay private, and final checkout always requires your button tap.",
           "",
-          "Send /ai on within 5 minutes to confirm opt-in, or continue using commands directly without AI.",
+          "Tap Confirm below within 5 minutes to enable AI:",
         ].join("\n"),
       ),
+      reply_markup: kb,
     };
   }
+
+  kb.text("✨ Enable AI", bind({ type: "command", name: "ai" })).text(
+    "🏠 Home",
+    bind({ type: "command", name: "home" }),
+  );
   return {
     text: clamp(
       [
-        "AI Chat Mode: Disabled",
-        ...(destinationLines.length > 0 ? ["", ...destinationLines] : []),
+        "✨ AI Assistant · Disabled",
+        DIVIDER,
+        ...(destinationLines.length > 0 ? destinationLines : []),
         "",
-        "Send /ai to review disclosure before enabling, or use commands directly.",
+        "Tap Enable AI to review privacy disclosure, or keep ordering with buttons.",
       ].join("\n"),
     ),
+    reply_markup: kb,
   };
 }
 
@@ -1365,15 +1590,19 @@ function renderAiFallback(data: unknown, bind: Parameters<Renderer>[1]) {
     ? record.commands.filter((c): c is string => typeof c === "string")
     : ["/address", "/search", "/cart", "/checkout"];
   const kb = new InlineKeyboard()
-    .text("Address", bind({ type: "command", name: "address" }))
-    .text("Search", bind({ type: "command", name: "search" }))
+    .text("📍 Address", bind({ type: "command", name: "address" }))
+    .text("🔍 Search", bind({ type: "command", name: "search" }))
     .row()
-    .text("Cart", bind({ type: "command", name: "cart" }))
-    .text("Checkout", bind({ type: "command", name: "checkout" }));
+    .text("🛒 Cart", bind({ type: "command", name: "cart" }))
+    .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
+    .row()
+    .text("🏠 Home", bind({ type: "command", name: "home" }));
   return {
     text: clamp(
       [
-        "AI could not handle that request directly. Use the ordering commands below to continue:",
+        "✨ Let's use quick buttons for that",
+        DIVIDER,
+        "AI couldn't match that request directly — pick an action below:",
         commandsList.join(" · "),
       ].join("\n"),
     ),
@@ -1383,16 +1612,20 @@ function renderAiFallback(data: unknown, bind: Parameters<Renderer>[1]) {
 
 function renderCancelled(bind: Parameters<Renderer>[1]) {
   const kb = new InlineKeyboard()
-    .text("View Cart", bind({ type: "command", name: "cart" }))
-    .text("Saved addresses", bind({ type: "command", name: "address" }));
+    .text("🛒 Cart", bind({ type: "command", name: "cart" }))
+    .text("📍 Addresses", bind({ type: "command", name: "address" }))
+    .row()
+    .text("🏠 Home", bind({ type: "command", name: "home" }));
   return {
-    text: "Action cancelled. No changes were submitted.",
+    text: "❌ Action cancelled — no changes were submitted.",
     reply_markup: kb,
   };
 }
 
 export const render: Renderer = (model, bind) => {
   switch (model.kind) {
+    case "home":
+      return renderHome(model.data, bind);
     case "addresses":
       return renderAddresses(model.data, bind);
     case "suggestions":
@@ -1410,7 +1643,7 @@ export const render: Renderer = (model, bind) => {
     case "vouchers":
       return renderVouchers(model.data, bind);
     case "prompt":
-      return renderPrompt(model.data);
+      return renderPrompt(model.data, bind);
     case "payments":
       return renderPayments(model.data, bind);
     case "checkout":
@@ -1428,16 +1661,20 @@ export const render: Renderer = (model, bind) => {
     case "delete":
       return renderDelete(model.data, bind);
     case "deleted":
-      return renderDeleted();
+      return renderDeleted(bind);
     case "ai":
-      return renderAi(model.data);
+      return renderAi(model.data, bind);
     case "aiFallback":
       return renderAiFallback(model.data, bind);
     case "cancelled":
       return renderCancelled(bind);
     default:
       return {
-        text: "Updated view unavailable. Use a command such as /address, /search, /cart, or /track to continue.",
+        text: "🍽️ View updated — tap below to open the menu.",
+        reply_markup: new InlineKeyboard().text(
+          "🏠 Home",
+          bind({ type: "command", name: "home" }),
+        ),
       };
   }
 };

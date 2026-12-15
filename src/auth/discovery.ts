@@ -39,20 +39,25 @@ export async function discover(config: Config, request = fetch) {
       authorization_response_iss_parameter_supported: z.boolean().optional(),
     })
     .parse(a);
-  const requested = [
-    "addresses:read",
-    "addresses:write",
-    "catalog:read",
-    "cart:write",
-    "checkout:write",
-    "orders:read",
-  ].filter(
+  const requested = (
+    config.CHOWDECK_ENV === "production"
+      ? ["addresses:read", "catalog:read", "orders:read"]
+      : [
+          "addresses:read",
+          "addresses:write",
+          "catalog:read",
+          "cart:write",
+          "checkout:write",
+          "orders:read",
+        ]
+  ).filter(
     (s) =>
       metadata.scopes_supported.includes(s) &&
       protectedResource.scopes_supported.includes(s),
   );
   if (
     !requested.length ||
+    (config.CHOWDECK_ENV === "production" && requested.length !== 3) ||
     !protectedResource.authorization_servers.includes(origin) ||
     !metadata.code_challenge_methods_supported.includes("S256")
   )

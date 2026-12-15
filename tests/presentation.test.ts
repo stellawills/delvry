@@ -32,6 +32,7 @@ describe("Telegram presentation renderer", () => {
     expect(addresses.actions).toEqual([
       { type: "selectAddress", id: 7 },
       { type: "prompt", field: "address" },
+      { type: "command", name: "home" },
     ]);
 
     const suggestions = capture("suggestions", [
@@ -151,7 +152,10 @@ describe("Telegram presentation renderer", () => {
   it("renders cart indices including zero removal, vouchers, and prompts safely", () => {
     const emptyCart = capture("cart", null);
     expect(emptyCart.output.text.toLowerCase()).toContain("empty");
-    expect(emptyCart.actions).toEqual([{ type: "prompt", field: "search" }]);
+    expect(emptyCart.actions).toEqual([
+      { type: "prompt", field: "search" },
+      { type: "command", name: "home" },
+    ]);
 
     const cart = capture("cart", {
       vendor_id: 12,
@@ -216,7 +220,7 @@ describe("Telegram presentation renderer", () => {
     const tipPrompt = capture("prompt", { field: "tip" });
     expect(tipPrompt.output.text.toLowerCase()).toContain("reply directly");
     expect(tipPrompt.output.text.toLowerCase()).toContain("minor units");
-    expect(tipPrompt.actions).toHaveLength(0);
+    expect(tipPrompt.actions).toEqual([{ type: "command", name: "checkout" }]);
 
     const answerPrompt = capture("prompt", {
       field: "answer",
@@ -347,6 +351,7 @@ describe("Telegram presentation renderer", () => {
     expect(unknownRecovery.actions).toEqual([
       { type: "prompt", field: "order" },
       { type: "checkedNoOrder" },
+      { type: "command", name: "home" },
     ]);
 
     const knownRecovery = capture("recovery", {
@@ -355,24 +360,48 @@ describe("Telegram presentation renderer", () => {
       status: "uncertain",
       warning: "A second order could charge you twice.",
     });
-    expect(knownRecovery.actions).toEqual([{ type: "prompt", field: "order" }]);
+    expect(knownRecovery.actions).toEqual([
+      { type: "prompt", field: "order" },
+      { type: "command", name: "home" },
+    ]);
 
     const del = capture("delete", { deferred: true });
     expect(del.output.text.toLowerCase()).toContain("retained");
-    expect(del.actions).toEqual([{ type: "erase" }]);
+    expect(del.actions).toEqual([
+      { type: "erase" },
+      { type: "command", name: "home" },
+    ]);
 
     const orders = capture("orders", [
       { key: "k1", vendor: "Mama Put", status: "preparing", payment: "paid" },
     ]);
-    expect(orders.actions).toEqual([{ type: "track", key: "k1" }]);
+    expect(orders.actions).toEqual([
+      { type: "track", key: "k1" },
+      { type: "command", name: "home" },
+    ]);
 
     const history = capture("history", [
       { key: "k1", vendor: "Mama Put", total: 600000, currency: "NGN" },
     ]);
-    expect(history.actions).toEqual([{ type: "reorder", key: "k1" }]);
+    expect(history.actions).toEqual([
+      { type: "reorder", key: "k1" },
+      { type: "command", name: "home" },
+    ]);
+
+    const home = capture("home", {
+      linked: true,
+      address: 7,
+      aiAvailable: true,
+      aiEnabled: false,
+      hasUnresolved: false,
+    });
+    expect(home.actions).toContainEqual({ type: "command", name: "address" });
+    expect(home.actions).toContainEqual({ type: "prompt", field: "search" });
+    expect(home.actions).toContainEqual({ type: "command", name: "cart" });
+    expect(home.actions).toContainEqual({ type: "command", name: "checkout" });
 
     const ai = capture("ai", { available: false, enabled: false });
-    expect(ai.output.text.toLowerCase()).toContain("not available");
+    expect(ai.output.text.toLowerCase()).toContain("not configured");
 
     const aiConsent = capture("ai", {
       available: true,
@@ -385,7 +414,11 @@ describe("Telegram presentation renderer", () => {
       requiresConsent: true,
     });
     expect(aiConsent.output.text).toContain("gemini-2.5-flash");
-    expect(aiConsent.output.text).toContain("/ai on");
+    expect(aiConsent.actions).toContainEqual({
+      type: "command",
+      name: "ai",
+      input: "on",
+    });
 
     const aiFallback = capture("aiFallback", {
       commands: ["/address", "/search", "/cart", "/checkout"],
@@ -537,8 +570,31 @@ describe("Telegram presentation renderer", () => {
       } as typeof bot.botInfo;
 
       bot.api.config.use(async (_, method, payload) => {
-        if (method === "editMessageText") {
+        if (method === "editMessageText" && "text" in payload) {
           edits++;
+          const markup = (
+            payload as {
+              reply_markup?: {
+                inline_keyboard?: Array<
+                  Array<{ text: string; callback_data?: string }>
+                >;
+              };
+            }
+          ).reply_markup;
+          const buttons = (markup?.inline_keyboard ?? [])
+            .flat()
+            .filter((b): b is { text: string; callback_data: string } =>
+              Boolean(b.callback_data),
+            )
+            .map((b) => ({ text: b.text, data: b.callback_data }));
+          const messageId = Number(
+            (payload as { message_id: number }).message_id,
+          );
+          const existing = sent.find((m) => m.id === messageId);
+          if (existing) {
+            existing.text = String(payload.text);
+            existing.buttons = buttons;
+          }
           return { ok: true, result: true as never };
         }
         if (method === "sendMessage" && "text" in payload) {
@@ -605,13 +661,25 @@ describe("Telegram presentation renderer", () => {
         });
       };
 
-      await cmd("/address");
+      await cmd("/home");
+      const homeMsgId = last().id;
+      await click("Search Food");
+      expect(last().id).toBe(homeMsgId);
+      await click("Cancel");
+      expect(last().id).toBe(homeMsgId);
+      await click("Addresses");
+      expect(last().id).toBe(homeMsgId);
       await click("10 Admiralty Way");
+      expect(last().id).toBe(homeMsgId);
       await cmd("/search jollof");
+      const browseMsgId = last().id;
       await click("Mama Put");
+      expect(last().id).toBe(browseMsgId);
       await click("Add Jollof");
+      expect(last().id).toBe(browseMsgId);
       await click("Checkout");
-      await click("Pay with Wallet");
+      expect(last().id).toBe(browseMsgId);
+      await click("Wallet");
       expect(last().text).toContain("₦1,000.00");
       await click("Confirm & Pay");
       expect(confirmed).toBe(1);
@@ -620,6 +688,7 @@ describe("Telegram presentation renderer", () => {
       expect(last().text).toContain("123456");
       expect(last().buttons).toHaveLength(0);
 
+      const editsBefore = edits;
       const publish = updates(bot, db, cfg, render);
       const row = (await db.transaction(owner, (r) => r.list("orders")))[0]!;
       const state = await orders({
@@ -628,7 +697,7 @@ describe("Telegram presentation renderer", () => {
         private: true,
       }).track(String(row.id), true);
       await publish("42", String(row.id), last().id, state);
-      expect(edits).toBe(1);
+      expect(edits - editsBefore).toBe(1);
     } finally {
       await db.close();
       rmSync(dir, { recursive: true, force: true });

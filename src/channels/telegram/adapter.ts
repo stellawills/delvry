@@ -19,6 +19,7 @@ export function telegram(
     cfg.TELEGRAM_ALLOWED_USER_IDS?.includes(id) ?? true;
   const seen = new Set<number>();
   const limits = new Map<number, { until: number; count: number }>();
+  const loginMessages = new Map<string, { id: number; expires: number }>();
   let handlers: ReturnType<typeof registerOrdering> | undefined;
   bot.use(async (ctx, next) => {
     if (
@@ -41,31 +42,71 @@ export function telegram(
     try {
       await next();
     } catch {
-      await ctx.reply("Request failed. Check /status or restart /login.");
+      await ctx.reply(
+        "⚠️ Request failed. Tap /menu to continue, or /status to check your connection.",
+      );
     }
   });
-  bot.command(["start", "login"], async (ctx) => {
-    handlers?.reset(String(ctx.chat.id));
-    const url = await auth.login(String(ctx.chat.id));
-    await ctx.reply("Sign in to Chowdeck. Keep this link private.", {
-      protect_content: true,
-      reply_markup: new InlineKeyboard().url("Sign in", url),
-    });
+  async function startLogin(chatId: string) {
+    handlers?.reset(chatId);
+    const url = await auth.login(chatId);
+    const sent = await bot.api.sendMessage(
+      chatId,
+      "🍽️ Welcome to delvry!\n\n🔐 Tap below to sign in with your Chowdeck account. Keep this link private.",
+      {
+        protect_content: true,
+        reply_markup: new InlineKeyboard().url("🔐 Sign in with Chowdeck", url),
+      },
+    );
+    if (
+      sent &&
+      typeof sent === "object" &&
+      "message_id" in sent &&
+      typeof sent.message_id === "number"
+    ) {
+      loginMessages.set(chatId, {
+        id: sent.message_id,
+        expires: Date.now() + 300000,
+      });
+    }
+  }
+  bot.command("login", async (ctx) => {
+    await startLogin(String(ctx.chat.id));
+  });
+  bot.command("start", async (ctx) => {
+    const user = String(ctx.chat.id);
+    if (backend && handlers) {
+      const linked = await backend.db.transaction(
+        {
+          user_id: "tg-" + user,
+          provider: "chowdeck",
+          environment: cfg.CHOWDECK_ENV,
+        },
+        async (r) => (await r.list("oauth_tokens")).length > 0,
+      );
+      if (linked) {
+        await handlers.home(user);
+        return;
+      }
+    }
+    await startLogin(user);
   });
   bot.command("logout", async (ctx) => {
-    handlers?.reset(String(ctx.chat.id));
-    await auth.logout(String(ctx.chat.id));
-    await ctx.reply("Disconnected.");
+    const user = String(ctx.chat.id);
+    handlers?.reset(user);
+    loginMessages.delete(user);
+    await auth.logout(user);
+    await ctx.reply(
+      "👋 Disconnected from Chowdeck. Send /login anytime to reconnect.",
+    );
   });
   bot.command("status", async (ctx) => {
     const result = await auth.probe(String(ctx.chat.id));
     await ctx.reply(
-      "Address read succeeded. MCP " +
-        result.protocol +
-        ", " +
-        result.count +
-        " tools. Payment tools: " +
-        (result.paymentSchemas.join(", ") || "none"),
+      "✅ Connected to Chowdeck\n\n" +
+        `🔌 MCP: ${result.protocol}\n` +
+        `🧰 Tools available: ${result.count}\n` +
+        `💳 Payment tools: ${result.paymentSchemas.join(", ") || "none"}`,
     );
   });
   bot.callbackQuery(/^link:([yn]):([\w-]{43})$/, async (ctx) => {
@@ -80,9 +121,15 @@ export function telegram(
       yes,
     );
     await ctx.answerCallbackQuery();
-    await ctx.editMessageText(
-      yes ? "Connected. Run /status to verify read access." : "Link cancelled.",
-    );
+    if (yes && handlers) {
+      await handlers.home(String(message.chat.id), message.message_id);
+    } else {
+      await ctx.editMessageText(
+        yes
+          ? "✅ Connected! Send /menu to start ordering."
+          : "❌ Account link cancelled.",
+      );
+    }
   });
   if (backend)
     handlers = registerOrdering(
@@ -97,18 +144,28 @@ export function telegram(
   bot.catch(() => {});
   async function deliver(id: string, ref?: string) {
     if (!allowed(id)) throw Error("Access denied");
-    const sent = ref
-      ? await bot.api.sendMessage(
-          id,
-          "Only confirm if you just signed in to your own Chowdeck account.",
-          {
-            protect_content: true,
-            reply_markup: new InlineKeyboard()
-              .text("Confirm", "link:y:" + ref)
-              .text("Cancel", "link:n:" + ref),
-          },
-        )
-      : await bot.api.sendMessage(id, "Login cancelled.");
+    const text = ref
+      ? "🔐 Confirm Account Link\n\nOnly tap Confirm if you just signed in to your own Chowdeck account."
+      : "❌ Login cancelled.";
+    const reply_markup = ref
+      ? new InlineKeyboard()
+          .text("✅ Confirm Link", "link:y:" + ref)
+          .text("❌ Cancel", "link:n:" + ref)
+      : undefined;
+    const existing = loginMessages.get(id);
+    loginMessages.delete(id);
+    if (existing && existing.expires > Date.now()) {
+      try {
+        await bot.api.editMessageText(id, existing.id, text, { reply_markup });
+        return String(existing.id);
+      } catch {
+        // Fall back to sending a fresh message if the login message cannot be edited.
+      }
+    }
+    const sent = await bot.api.sendMessage(id, text, {
+      protect_content: true,
+      reply_markup,
+    });
     return String(sent.message_id);
   }
   return {
@@ -116,8 +173,10 @@ export function telegram(
     deliver,
     sweep() {
       handlers?.sweep();
-      for (const [id, l] of limits)
-        if (l.until <= Date.now()) limits.delete(id);
+      const now = Date.now();
+      for (const [id, l] of limits) if (l.until <= now) limits.delete(id);
+      for (const [id, m] of loginMessages)
+        if (m.expires <= now) loginMessages.delete(id);
     },
   };
 }

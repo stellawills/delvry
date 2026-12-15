@@ -304,9 +304,10 @@ it.each([false, true])(
         chat: "42",
         private: true,
       }).track(key);
+      const beforeTrackingEdits = edits;
       await publish("42", key, msg, state);
       await publish("42", key, msg, state);
-      expect(edits).toBe(1);
+      expect(edits - beforeTrackingEdits).toBe(1);
       await command("/reorder");
       await choose({ type: "reorder", key });
       expect(kind).toBe("payments");

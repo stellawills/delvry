@@ -13,8 +13,7 @@ import { updates } from "./channels/telegram/tracking.js";
 const log = createLogger();
 async function main() {
   const cfg = loadConfig();
-  if (cfg.CHOWDECK_ENV !== "sandbox" || !cfg.TELEGRAM_BOT_TOKEN)
-    throw Error("Sandbox configuration required");
+  if (!cfg.TELEGRAM_BOT_TOKEN) throw Error("Telegram token required");
   const d = await discover(cfg);
   const db = await openStorage(cfg, () => {
     log("provider_error");
@@ -54,9 +53,10 @@ async function main() {
     await db.verifyRecords();
     await db.sweepAuth(true);
     await db.maintainOrders(true);
-    polling = setInterval(() => {
-      void tick().catch(() => log("provider_error"));
-    }, 5000);
+    if (cfg.CHOWDECK_ENV === "sandbox")
+      polling = setInterval(() => {
+        void tick().catch(() => log("provider_error"));
+      }, 5000);
     await bot.init();
     await app.listen({ host: cfg.HTTP_HOST, port: 3000 });
     const stop = () => {
