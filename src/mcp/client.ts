@@ -57,6 +57,12 @@ async function response(res: Response, id: string) {
     await reader.cancel().catch(() => {});
   }
 }
+const liveCartTools = new Set([
+  "get_cart",
+  "create_cart",
+  "update_cart",
+  "discover_vouchers",
+]);
 const liveReads = new Set([
   "get_saved_addresses",
   "search_restaurants",
@@ -70,6 +76,7 @@ export function transport(
   token: string,
   request: typeof fetch,
   revision: () => string,
+  liveCart = false,
 ) {
   return async function send(method: string, params: object) {
     if (
@@ -81,7 +88,10 @@ export function transport(
         method === "tools/call" &&
         "name" in params &&
         typeof params.name === "string" &&
-        liveReads.has(params.name)
+        (liveReads.has(params.name) ||
+          (resource === "https://api.chowdeck.com/mcp" &&
+            liveCart &&
+            liveCartTools.has(params.name)))
       )
     )
       throw Error("Read-only MCP connection");
@@ -140,12 +150,17 @@ export function transport(
     }
   };
 }
-export function client(resource: string, token: string, request = fetch) {
+export function client(
+  resource: string,
+  token: string,
+  request = fetch,
+  liveCart = false,
+) {
   let version = "",
     tools:
       | Awaited<ReturnType<typeof ListToolsResultSchema.parse>>["tools"]
       | undefined;
-  const send = transport(resource, token, request, () => version);
+  const send = transport(resource, token, request, () => version, liveCart);
   async function list() {
     if (tools) return tools;
     const init = InitializeResultSchema.parse(

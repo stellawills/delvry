@@ -9,6 +9,13 @@ import { assistant } from "../../core/ai/agent.js";
 
 type Orders = ReturnType<typeof ordering>;
 type Api = ReturnType<Orders>;
+async function selectedAddress(api: Api, id?: number) {
+  if (!id) return;
+  const list = await api.read("get_saved_addresses", {}).catch(() => null);
+  return Array.isArray(list)
+    ? list.find((entry) => entry?.id === id)
+    : undefined;
+}
 type Card = Parameters<Parameters<Api["address"]>[1]>[0];
 type Model = { kind: string; data: unknown };
 type Output = { text: string; reply_markup?: InlineKeyboard };
@@ -42,6 +49,7 @@ type Item = z.input<typeof item>;
 export type Action =
   | { type: "selectAddress" | "vendor" | "category"; id: number }
   | { type: "page"; page: number }
+  | { type: "menuPage"; page: number; category?: number }
   | { type: "resolve"; place_id: string }
   | { type: "address"; fields: Args }
   | { type: "add"; item: Item }
@@ -86,6 +94,7 @@ export type Renderer = (
   bind: (action: Action) => string,
 ) => Output;
 type Binding = {
+  resumeSearch?: string;
   generation: string;
   message: number;
   expires: number;
@@ -126,21 +135,44 @@ export function registerOrdering(
     string,
     { generation: string; current?: NavEntry; stack: NavEntry[] }
   >();
+  const vendorNames = new Map<string, Map<number, string>>();
+  const menuCache = new Map<
+    string,
+    {
+      generation: string;
+      vendor: number;
+      category?: number;
+      data: unknown;
+      expires: number;
+    }
+  >();
   const active = new Map<string, Binding>();
   const prompts = new Map<
     string,
-    { binding: Binding; field: string; code?: string }
+    { binding: Binding; field: string; code?: string; replyId?: number }
   >();
+  async function removeSearchMessage(user: string, message: number) {
+    await bot.api.deleteMessage(user, message).catch(() => {});
+  }
   function reset(user: string, clearHistory = false) {
+    const replyId = prompts.get(user)?.replyId;
+    if (replyId !== undefined) void removeSearchMessage(user, replyId);
     active.delete(user);
     prompts.delete(user);
-    if (clearHistory) nav.delete(user);
+    if (clearHistory) {
+      nav.delete(user);
+      menuCache.delete(user);
+      vendorNames.delete(user);
+    }
   }
   const sweep = () => {
     ai.sweep();
+    const now = Date.now();
     for (const [id, entry] of disclosures)
-      if (entry.expires <= Date.now()) disclosures.delete(id);
-    for (const [user, b] of active) if (b.expires <= Date.now()) reset(user);
+      if (entry.expires <= now) disclosures.delete(id);
+    for (const [id, entry] of menuCache)
+      if (entry.expires <= now) menuCache.delete(id);
+    for (const [user, b] of active) if (b.expires <= now) reset(user);
   };
   function flow(user: string) {
     const api = orders({ sender: user, chat: user, private: true });
@@ -191,10 +223,26 @@ export function registerOrdering(
               ? { kind, action: { type: "page", page } }
               : undefined;
           }
-          case "menu":
+          case "menu": {
+            const m =
+              data && typeof data === "object"
+                ? (data as { page?: number; category?: number })
+                : undefined;
+            const page =
+              typeof m?.page === "number" && Number.isSafeInteger(m.page)
+                ? m.page
+                : 0;
             return s.vendor
-              ? { kind, action: { type: "vendor", id: s.vendor } }
+              ? {
+                  kind,
+                  action: {
+                    type: "menuPage",
+                    page,
+                    ...(m?.category ? { category: m.category } : {}),
+                  },
+                }
               : undefined;
+          }
           case "cart":
             return { kind, action: { type: "command", name: "cart" } };
           case "vouchers":
@@ -343,13 +391,27 @@ export function registerOrdering(
         const c = cart.parse(raw);
         valid(c.vendor_id === vendor() && c.address_id === address());
         money(c.total, c.currency);
-        return c;
+        return raw;
       };
       const getCart = async () => {
-        const c = await displayCart();
+        const c = cart.nullable().parse(await displayCart());
         if (!c?.items.length) throw Error("Cart is empty");
         return c;
       };
+      async function startSearch(query: string) {
+        if (s.address === undefined) {
+          const addresses = await api.read("get_saved_addresses", {});
+          if (!Array.isArray(addresses)) throw Error("Invalid addresses");
+          if (addresses.length !== 1) {
+            const picker: Binding = await show("addresses", addresses);
+            picker.resumeSearch = query;
+            return picker;
+          }
+          s.address = identifier.parse(addresses[0]?.id);
+          await save();
+        }
+        return query ? search(query) : ask("search");
+      }
       async function search(query: string, page = 0) {
         const hits = await api.read("search_restaurants", {
           query: z.string().trim().min(1).max(200).parse(query),
@@ -361,12 +423,67 @@ export function registerOrdering(
             page >= 0 &&
             (page === 0 || page * 5 < hits.length),
         );
+        const names = vendorNames.get(user) ?? new Map<number, string>();
+        for (const raw of hits) {
+          if (!raw || typeof raw !== "object") continue;
+          const r = raw as Record<string, unknown>;
+          const id =
+            typeof r.id === "number"
+              ? r.id
+              : typeof r.vendor_id === "number"
+                ? r.vendor_id
+                : undefined;
+          const name =
+            typeof r.name === "string"
+              ? r.name.trim()
+              : typeof r.vendor_name === "string"
+                ? r.vendor_name.trim()
+                : "";
+          if (id && name) names.set(id, name);
+        }
+        vendorNames.set(user, names);
         s.query = query;
         await save();
         await show("results", {
           page,
           total: hits.length,
           results: hits.slice(page * 5, page * 5 + 5),
+        });
+      }
+      async function showMenu(page = 0, category?: number, forceFresh = false) {
+        valid(Number.isSafeInteger(page) && page >= 0);
+        const vId = vendor();
+        const catId =
+          category !== undefined ? identifier.parse(category) : undefined;
+        const cached = menuCache.get(user);
+        let rawMenu: unknown;
+        if (
+          !forceFresh &&
+          cached &&
+          cached.generation === generation &&
+          cached.vendor === vId &&
+          cached.category === catId &&
+          cached.expires > Date.now()
+        ) {
+          rawMenu = cached.data;
+        } else {
+          rawMenu = await api.read("get_restaurant_menu", {
+            vendor_id: vId,
+            ...(catId !== undefined ? { menu_category_id: catId } : {}),
+          });
+          menuCache.set(user, {
+            generation,
+            vendor: vId,
+            category: catId,
+            data: rawMenu,
+            expires: Date.now() + 300000,
+          });
+        }
+        return show("menu", {
+          menu: rawMenu,
+          page,
+          category: catId,
+          vendorName: vendorNames.get(user)?.get(vId),
         });
       }
       async function options() {
@@ -477,6 +594,9 @@ export function registerOrdering(
             return show("home", {
               linked: !!generation,
               address: s.address,
+              selectedAddress: generation
+                ? await selectedAddress(api, s.address)
+                : undefined,
               vendor: s.vendor,
               aiAvailable: !!destination,
               aiEnabled: enabled,
@@ -496,7 +616,7 @@ export function registerOrdering(
             }
             return show("addresses", await api.read("get_saved_addresses", {}));
           case "search":
-            return arg ? search(arg) : ask("search");
+            return startSearch(arg);
           case "cart":
             return show("cart", await displayCart());
           case "checkout":
@@ -509,7 +629,10 @@ export function registerOrdering(
                 currency,
                 vendor_id: vendor(),
               }),
-              balances: await api.read("get_voucher_balances", { currency }),
+              balances:
+                cfg.CHOWDECK_ENV === "production"
+                  ? []
+                  : await api.read("get_voucher_balances", { currency }),
             });
           }
           case "track":
@@ -593,15 +716,28 @@ export function registerOrdering(
           undefined,
           source?.attempt,
         );
-        prompts.set(user, { binding, field, code });
+        // ForceReply cannot share the inline Back keyboard or be added by editing.
+        const reply =
+          field === "search"
+            ? await bot.api
+                .sendMessage(user, "🔍 What would you like to eat?", {
+                  protect_content: true,
+                  reply_markup: {
+                    force_reply: true,
+                    input_field_placeholder: "Food or restaurant name",
+                  },
+                })
+                .catch(() => undefined)
+            : undefined;
+        prompts.set(user, { binding, field, code, replyId: reply?.message_id });
       }
       switch (action.type) {
         case "selectAddress": {
           const addresses = await api.read("get_saved_addresses", {});
-          valid(
+          const selected =
             Array.isArray(addresses) &&
-              addresses.some((a) => a.id === action.id),
-          );
+            addresses.find((a) => a?.id === action.id);
+          valid(selected);
           Object.assign(s, {
             address: identifier.parse(action.id),
             vendor: undefined,
@@ -609,7 +745,12 @@ export function registerOrdering(
             tip: 0,
           });
           await save();
-          return show("selected", { address: s.address });
+          if (source?.resumeSearch !== undefined)
+            return startSearch(source.resumeSearch);
+          return show("selected", {
+            address: s.address,
+            selectedAddress: selected,
+          });
         }
         case "resolve":
           return show(
@@ -623,22 +764,23 @@ export function registerOrdering(
           return api.address(action.fields, deliver);
         case "page":
           return search(s.query ?? "", action.page);
+        case "menuPage":
+          return showMenu(action.page, action.category, false);
         case "vendor":
         case "category": {
           if (action.type === "vendor" && s.vendor !== action.id) {
             s.vendor = identifier.parse(action.id);
             s.tip = 0;
             s.codes = [];
+            menuCache.delete(user);
             await save();
           }
-          return show(
-            "menu",
-            await api.read("get_restaurant_menu", {
-              vendor_id: vendor(),
-              ...(action.type === "category"
-                ? { menu_category_id: identifier.parse(action.id) }
-                : {}),
-            }),
+          return showMenu(
+            0,
+            action.type === "category"
+              ? identifier.parse(action.id)
+              : undefined,
+            true,
           );
         }
         case "add": {
@@ -646,7 +788,18 @@ export function registerOrdering(
           if (raw == null) return edit([action.item], {}, true);
           const c = cart.parse(raw);
           valid(c.address_id === address() && c.vendor_id === vendor());
-          return edit([...c.items, action.item], {
+          const items = [...c.items];
+          const same = items.find(
+            (entry) =>
+              entry.item_id === action.item.item_id &&
+              (!action.item.pack_reference ||
+                entry.pack_reference === action.item.pack_reference) &&
+              JSON.stringify(entry.modifiers ?? []) ===
+                JSON.stringify(action.item.modifiers ?? []),
+          );
+          if (same) same.quantity += action.item.quantity;
+          else items.push(item.parse(action.item));
+          return edit(items, {
             customer_vendor_note: c.customer_vendor_note,
             customer_delivery_note: c.customer_delivery_note,
           });
@@ -663,8 +816,9 @@ export function registerOrdering(
           });
         }
         case "prompt": {
+          if (action.field === "search") return startSearch(input ?? "");
           if (!input) return ask(action.field);
-          if (action.field === "address" || action.field === "search")
+          if (action.field === "address")
             return dispatch(
               { type: "command", name: action.field },
               source,
@@ -813,12 +967,57 @@ export function registerOrdering(
     }
     return dispatch;
   }
+  async function liveNotice(user: string, action: Action) {
+    if (cfg.CHOWDECK_ENV !== "production") return;
+    if (
+      action.type === "payment" ||
+      action.type === "approve" ||
+      action.type === "claim" ||
+      action.type === "apply" ||
+      (action.type === "command" && action.name === "checkout") ||
+      (action.type === "prompt" && action.field === "tip")
+    )
+      return "Checkout, payments and voucher redemption are disabled in live testing.";
+    if (
+      action.type === "add" ||
+      action.type === "quantity" ||
+      action.type === "reorder" ||
+      (action.type === "prompt" &&
+        ["deliveryNote", "vendorNote"].includes(action.field)) ||
+      (action.type === "command" &&
+        ["cart", "vouchers", "reorder"].includes(action.name))
+    ) {
+      if (cfg.CHOWDECK_LIVE_CART !== "true")
+        return "Live testing is read-only. Cart changes are disabled.";
+      const granted = await db.transaction(
+        {
+          user_id: "tg-" + user,
+          provider: "chowdeck",
+          environment: cfg.CHOWDECK_ENV,
+        },
+        async (r) => {
+          const [token] = await r.list("oauth_tokens");
+          return String(token?.scopes).split(" ").includes("cart:write");
+        },
+      );
+      if (!granted)
+        return "Send /login and approve cart access before using the cart.";
+    }
+  }
   for (const name of commands)
     bot.command(name, async (ctx) => {
       const user = String(ctx.chat.id);
       sweep();
+      const cartNotice = await liveNotice(user, { type: "command", name });
+      if (cartNotice) {
+        await ctx.reply(cartNotice);
+        return;
+      }
       reset(user);
-      await flow(user)({ type: "command", name }, undefined, ctx.match.trim());
+      const input = ctx.match.trim();
+      await flow(user)({ type: "command", name }, undefined, input);
+      if (name === "search" && input && ctx.message)
+        await removeSearchMessage(user, ctx.message.message_id);
     });
   bot.callbackQuery(/^ord:[\w-]{22}$/, async (ctx) => {
     const user = String(ctx.from.id);
@@ -832,14 +1031,19 @@ export function registerOrdering(
       await ctx.answerCallbackQuery();
       return;
     }
+    const cartNotice = await liveNotice(user, action);
+    if (cartNotice) {
+      await ctx.answerCallbackQuery({ text: cartNotice, show_alert: true });
+      return;
+    }
     reset(user);
     await ctx.answerCallbackQuery();
     await flow(user)(action, binding);
   });
   bot.on("message:text", async (ctx) => {
     const user = String(ctx.chat.id);
-    const prompt = prompts.get(user);
     sweep();
+    const prompt = prompts.get(user);
     if (
       !prompt &&
       !ctx.message.reply_to_message &&
@@ -849,12 +1053,27 @@ export function registerOrdering(
       await flow(user)({ type: "natural", text: ctx.message.text.trim() });
       return;
     }
+    if (!prompt || ctx.message.text.startsWith("/")) return;
+    const target = ctx.message.reply_to_message?.message_id;
+    const search = prompt.field === "search";
     if (
-      !prompt ||
-      ctx.message.text.startsWith("/") ||
-      ctx.message.reply_to_message?.message_id !== prompt.binding.message
+      target !== prompt.binding.message &&
+      !(search && (target === undefined || target === prompt.replyId))
     )
       return;
+    if (search && !ctx.message.text.trim()) return;
+    if (search) {
+      await flow(user)(
+        { type: "prompt", field: "search" },
+        prompt.binding,
+        ctx.message.text.trim(),
+      );
+      prompts.delete(user);
+      if (prompt.replyId !== undefined)
+        await removeSearchMessage(user, prompt.replyId);
+      await removeSearchMessage(user, ctx.message.message_id);
+      return;
+    }
     reset(user);
     const action: Action =
       prompt.field === "answer"
@@ -898,6 +1117,9 @@ export function registerOrdering(
         data: {
           linked: !!generation,
           address: s.address,
+          selectedAddress: generation
+            ? await selectedAddress(api, s.address)
+            : undefined,
           vendor: s.vendor,
           aiAvailable: !!destination,
           aiEnabled: enabled,

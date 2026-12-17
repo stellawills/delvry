@@ -121,3 +121,58 @@ it("blocks non-allowlisted dispatch before network access", async () => {
     });
   expect(request).toHaveBeenCalledTimes(5);
 });
+it("enables cart tools only in explicit live cart mode and never enables payment", async () => {
+  const mode = {
+    ...settings,
+    CHOWDECK_LIVE_READ_ONLY: "false",
+    CHOWDECK_LIVE_CART: "true",
+  };
+  expect(() =>
+    loadConfig({ ...settings, CHOWDECK_LIVE_CART: "true" }),
+  ).toThrow();
+  expect(() => loadConfig({ ...mode, CHOWDECK_ENV: "sandbox" })).toThrow();
+  const d = await discover(loadConfig(mode), async () =>
+    Response.json({
+      resource: origin + "/mcp",
+      authorization_servers: [origin],
+      issuer: origin,
+      authorization_endpoint: origin + "/oauth/authorize",
+      token_endpoint: origin + "/oauth/token",
+      client_id_metadata_document_supported: true,
+      code_challenge_methods_supported: ["S256"],
+      scopes_supported: [
+        "addresses:read",
+        "catalog:read",
+        "orders:read",
+        "cart:write",
+        "checkout:write",
+        "addresses:write",
+      ],
+    }),
+  );
+  expect(d.scope).toBe("addresses:read catalog:read orders:read cart:write");
+  const request = vi.fn(async () => new Response(null, { status: 403 }));
+  const send = transport(d.resource, "fixture", request, () => "", true);
+  for (const name of [
+    "prepare_checkout",
+    "confirm_checkout",
+    "get_checkout_status",
+    "get_payment_options",
+    "get_voucher_balances",
+    "claim_voucher",
+    "save_address",
+    "unknown",
+  ])
+    await expect(send("tools/call", { name })).rejects.toThrow();
+  expect(request).not.toHaveBeenCalled();
+  for (const name of [
+    "create_cart",
+    "update_cart",
+    "get_cart",
+    "discover_vouchers",
+  ])
+    await expect(send("tools/call", { name })).rejects.toMatchObject({
+      status: 403,
+    });
+  expect(request).toHaveBeenCalledTimes(4);
+});

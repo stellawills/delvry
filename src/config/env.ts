@@ -12,6 +12,7 @@ const schema = z
   .object({
     CHOWDECK_ENV: z.enum(["sandbox", "production"]).default("sandbox"),
     CHOWDECK_LIVE_READ_ONLY: z.enum(["true", "false"]).default("false"),
+    CHOWDECK_LIVE_CART: z.enum(["true", "false"]).default("false"),
     HTTP_HOST: z.enum(["127.0.0.1", "0.0.0.0"]).default("127.0.0.1"),
     DATABASE_TYPE: z.enum(["sqlite", "postgres", "mysql"]).default("sqlite"),
     SQLITE_PATH: nonempty.default("./data/delvry.sqlite"),
@@ -86,7 +87,11 @@ const schema = z
       });
     const db = cfg.DATABASE_TYPE;
     const live = cfg.CHOWDECK_ENV === "production";
-    if (live !== (cfg.CHOWDECK_LIVE_READ_ONLY === "true"))
+    const cart = cfg.CHOWDECK_LIVE_CART === "true";
+    if (
+      (cart && !live) ||
+      (cfg.CHOWDECK_LIVE_READ_ONLY === "true") !== (live && !cart)
+    )
       invalid("CHOWDECK_LIVE_READ_ONLY");
     if (live) {
       if (cfg.TELEGRAM_ALLOWED_USER_IDS?.length !== 1)

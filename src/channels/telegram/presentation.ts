@@ -51,6 +51,27 @@ function label(text: string, max = MAX_LABEL_LENGTH): string {
   return compact.slice(0, max - 1) + "…";
 }
 
+function truncateWords(text: string, max: number): string {
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (compact.length <= max) return compact;
+  const slice = compact.slice(0, max - 1);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut =
+    lastSpace >= Math.floor(max * 0.55) ? slice.slice(0, lastSpace) : slice;
+  return cut.replace(/[,;:\-–—]+$/, "").trimEnd() + "…";
+}
+
+function cleanDisplayName(text: string): string {
+  return text
+    .replace(/\s*\+\s*/g, " + ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function shortPrice(formatted: string | undefined): string | undefined {
+  return formatted ? formatted.replace(/\.00$/, "") : undefined;
+}
+
 function formatMoneySafe(
   amount: unknown,
   currency: unknown,
@@ -347,10 +368,34 @@ function formatItemModifiers(rawModifiers: unknown): string | undefined {
   return parts.length > 0 ? parts.join(", ") : undefined;
 }
 
+function deliveryArea(record: RecordLike) {
+  const id = asPositiveInt(record.address);
+  if (!id) return "📍 Delivery area: Tap Addresses to pick one";
+  const address = record.selectedAddress;
+  if (isRecord(address) && address.id === id) {
+    const place = (value: unknown) =>
+      asString(isRecord(value) ? value.name : value);
+    const area =
+      place(address.area) ??
+      place(address.neighbourhood) ??
+      place(address.neighborhood) ??
+      place(address.district) ??
+      place(address.locality);
+    const parts = [area, place(address.city), place(address.state)].filter(
+      (v): v is string => !!v,
+    );
+    if (parts.length)
+      return (
+        "📍 Delivery area: " +
+        [...new Set(parts)].join(", ").replace(/\s+/g, " ").slice(0, 120)
+      );
+  }
+  return "📍 Delivery area unavailable. Tap Addresses to check.";
+}
+
 function renderHome(data: unknown, bind: Parameters<Renderer>[1]) {
   const record = isRecord(data) ? data : {};
   const linked = record.linked !== false;
-  const addressId = asPositiveInt(record.address);
   const aiAvailable = Boolean(record.aiAvailable);
   const aiEnabled = Boolean(record.aiEnabled);
   const hasUnresolved = Boolean(record.hasUnresolved);
@@ -359,9 +404,7 @@ function renderHome(data: unknown, bind: Parameters<Renderer>[1]) {
     "🍽️ delvry — Chowdeck Menu",
     DIVIDER,
     linked ? "✅ Account: Connected" : "🔒 Account: Not connected",
-    addressId
-      ? `📍 Delivery address: Selected (#${addressId})`
-      : "📍 Delivery address: Tap Addresses to pick one",
+    deliveryArea(record),
     aiAvailable
       ? `✨ AI Assistant: ${aiEnabled ? "Enabled" : "Off"}`
       : "✨ AI Assistant: Command mode",
@@ -520,7 +563,6 @@ function renderResolved(data: unknown, bind: Parameters<Renderer>[1]) {
 }
 
 function renderSelected(data: unknown, bind: Parameters<Renderer>[1]) {
-  const addressId = isRecord(data) ? asPositiveInt(data.address) : undefined;
   const kb = new InlineKeyboard()
     .text("🔍 Search Food", bind({ type: "prompt", field: "search" }))
     .text("🔁 Reorder", bind({ type: "command", name: "reorder" }))
@@ -531,9 +573,7 @@ function renderSelected(data: unknown, bind: Parameters<Renderer>[1]) {
     text: [
       "✅ Delivery Address Active",
       DIVIDER,
-      addressId
-        ? `📍 Delivering to saved address #${addressId}.`
-        : "📍 Your delivery address is ready.",
+      deliveryArea(isRecord(data) ? data : {}),
       "",
       "What are you craving today?",
     ].join("\n"),
@@ -575,9 +615,12 @@ function renderResults(data: unknown, bind: Parameters<Renderer>[1]) {
     if (raw.is_open === false) meta.push("🔴 Closed");
 
     const num = page * PAGE_SIZE + count;
-    lines.push(`${num}. 🍽️ ${name}`);
+    lines.push("", `${num}. 🍽️ ${cleanDisplayName(name)}`);
     if (meta.length > 0) lines.push(`   ${meta.join(" · ")}`);
-    kb.text(label(`🍽️ ${name}`), bind({ type: "vendor", id })).row();
+    kb.text(
+      label(`🍽️ ${cleanDisplayName(name)}`),
+      bind({ type: "vendor", id }),
+    ).row();
   }
 
   if (count === 0) {
@@ -599,11 +642,21 @@ function renderResults(data: unknown, bind: Parameters<Renderer>[1]) {
 }
 
 function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
-  const record = isRecord(data) ? data : undefined;
+  const isEnvelope =
+    isRecord(data) &&
+    "menu" in data &&
+    ("page" in data || "vendorName" in data || "category" in data);
+  const rawMenu = isEnvelope ? data.menu : data;
+  const requestedPage = isEnvelope ? (asNonNegativeInt(data.page) ?? 0) : 0;
+  const activeCategory = isEnvelope ? asPositiveInt(data.category) : undefined;
+  const envelopeVendorName = isEnvelope ? asString(data.vendorName) : undefined;
+
+  const record = isRecord(rawMenu) ? rawMenu : undefined;
   const currency = record ? asString(record.currency) : undefined;
-  const vendorName = record
-    ? (asString(record.vendor_name) ?? asString(record.name))
-    : undefined;
+  const vendorName =
+    (record
+      ? (asString(record.vendor_name) ?? asString(record.name))
+      : undefined) ?? envelopeVendorName;
 
   const categoriesRaw = record
     ? extractArray(record, ["categories", "menu_categories"])
@@ -611,8 +664,8 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
   const categories: Array<{ id: number; name: string }> = [];
   const itemsRaw: unknown[] = [];
 
-  if (Array.isArray(data)) {
-    itemsRaw.push(...data);
+  if (Array.isArray(rawMenu)) {
+    itemsRaw.push(...rawMenu);
   } else if (record) {
     itemsRaw.push(
       ...extractArray(record, ["items", "menu_items", "menu", "data"]),
@@ -631,17 +684,42 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
     }
   }
 
-  const lines = [
-    vendorName ? `📖 ${vendorName}` : "📖 Restaurant Menu",
-    DIVIDER,
-  ];
+  const validItems: Array<{ raw: RecordLike; itemId: number }> = [];
+  for (const rawItem of itemsRaw) {
+    if (!isRecord(rawItem)) continue;
+    const itemId = asPositiveInt(rawItem.item_id) ?? asPositiveInt(rawItem.id);
+    if (itemId) validItems.push({ raw: rawItem, itemId });
+  }
+
+  const totalItems = validItems.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
+  const page = Math.min(requestedPage, totalPages - 1);
+  const start = page * PAGE_SIZE;
+  const pageItems = validItems.slice(start, start + PAGE_SIZE);
+
+  const heading = vendorName
+    ? `🍽️ ${cleanDisplayName(vendorName)}`
+    : "📖 Restaurant Menu";
+  const pageSuffix =
+    totalPages > 1
+      ? ` · Page ${page + 1}/${totalPages} (${totalItems} items)`
+      : totalItems > 0
+        ? ` (${totalItems} item${totalItems === 1 ? "" : "s"})`
+        : "";
+
+  const lines = [`${heading}${pageSuffix}`, DIVIDER];
   const kb = new InlineKeyboard();
 
   if (categories.length > 0) {
     let catBtns = 0;
-    for (const cat of categories.slice(0, MAX_CATEGORY_BUTTONS)) {
+    if (activeCategory !== undefined) {
+      kb.text("🏷️ All", bind({ type: "menuPage", page: 0 }));
+      catBtns++;
+    }
+    for (const cat of categories.slice(0, Math.min(6, MAX_CATEGORY_BUTTONS))) {
+      const prefix = activeCategory === cat.id ? "✓ " : "🏷️ ";
       kb.text(
-        label(`🏷️ ${cat.name}`, 22),
+        label(`${prefix}${cat.name}`, 20),
         bind({ type: "category", id: cat.id }),
       );
       catBtns++;
@@ -650,20 +728,18 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
     if (catBtns % 2 !== 0) kb.row();
   }
 
-  let shownItems = 0;
   let totalButtons = 0;
-  for (const rawItem of itemsRaw) {
-    if (!isRecord(rawItem)) continue;
-    const itemId = asPositiveInt(rawItem.item_id) ?? asPositiveInt(rawItem.id);
-    if (!itemId) continue;
-    shownItems++;
-    const name =
+  pageItems.forEach(({ raw: rawItem, itemId }, idx) => {
+    const num = start + idx + 1;
+    const rawName =
       asString(rawItem.name) ?? asString(rawItem.title) ?? `Item #${itemId}`;
+    const name = cleanDisplayName(rawName);
     const itemCurrency = asString(rawItem.currency) ?? currency;
     const price = formatMoneySafe(
       rawItem.price ?? rawItem.unit_price ?? rawItem.amount,
       itemCurrency,
     );
+    const compactPrice = shortPrice(price);
     const desc = asString(rawItem.description);
     const unavailable =
       rawItem.available === false || rawItem.in_stock === false;
@@ -672,21 +748,38 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
       ? { variants: [], modifierSummary: "🚫 Sold out" }
       : buildMenuItemVariants(rawItem, itemId, name);
 
-    lines.push(
-      `${shownItems}. 🍲 ${name}${price ? ` — ${price}` : ""}${unavailable ? " (Sold out)" : ""}`,
-    );
-    if (desc) lines.push(`   ${clamp(desc, 110)}`);
+    lines.push("", `${num}. ${name}${unavailable ? " (Sold out)" : ""}`);
+    if (price) lines.push(`   💰 ${price}`);
+    if (desc) lines.push(`   ${truncateWords(desc, 76)}`);
     if (modifierSummary) lines.push(`   ↳ ${modifierSummary}`);
 
     for (const variant of variants) {
       if (totalButtons >= MAX_LIST_BUTTONS) break;
-      kb.text(variant.buttonLabel, bind(variant.action)).row();
+      const btnText =
+        variants.length === 1
+          ? label(
+              `➕ ${num}. ${name}${compactPrice ? ` · ${compactPrice}` : ""}`,
+            )
+          : label(`${num}. ${variant.buttonLabel}`);
+      kb.text(btnText, bind(variant.action)).row();
       totalButtons++;
     }
+  });
+
+  if (pageItems.length === 0) {
+    lines.push("", "😕 No menu items available in this category.");
   }
 
-  if (shownItems === 0) {
-    lines.push("😕 No menu items available in this category.");
+  if (totalPages > 1) {
+    const catArg =
+      activeCategory !== undefined ? { category: activeCategory } : {};
+    if (page > 0) {
+      kb.text("⬅️ Prev", bind({ type: "menuPage", page: page - 1, ...catArg }));
+    }
+    if (page + 1 < totalPages) {
+      kb.text("Next ➡️", bind({ type: "menuPage", page: page + 1, ...catArg }));
+    }
+    kb.row();
   }
 
   kb.text("🛒 Cart", bind({ type: "command", name: "cart" }))

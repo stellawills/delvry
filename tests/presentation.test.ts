@@ -11,7 +11,11 @@ import { openStorage } from "../src/storage/factory.js";
 import { ordering } from "../src/core/ordering.js";
 import { oauth } from "../src/auth/oauth.js";
 import { discover } from "../src/auth/discovery.js";
-import type { Args, Call } from "../src/providers/chowdeck.js";
+import {
+  normalizeCart,
+  type Args,
+  type Call,
+} from "../src/providers/chowdeck.js";
 
 function capture(kind: string, data: unknown) {
   const bound: Array<{ token: string; action: Action }> = [];
@@ -62,8 +66,22 @@ describe("Telegram presentation renderer", () => {
     const incomplete = capture("resolved", { street: "Only street" });
     expect(incomplete.actions.some((a) => a.type === "address")).toBe(false);
 
-    const selected = capture("selected", { address: 7 });
-    expect(selected.output.text).toContain("#7");
+    const selected = capture("selected", {
+      address: 7,
+      selectedAddress: {
+        id: 7,
+        area: { name: "Lekki" },
+        city: "Lagos",
+        state: "Lagos",
+        street: "Private street",
+      },
+    });
+    expect(selected.output.text).toContain("Delivery area: Lekki, Lagos\n");
+    expect(selected.output.text).not.toMatch(/#7|Private street/);
+    expect(
+      capture("home", { address: 7, selectedAddress: { id: 8, city: "Wrong" } })
+        .output.text,
+    ).not.toMatch(/#7|Wrong/);
     expect(selected.actions).toContainEqual({
       type: "prompt",
       field: "search",
@@ -147,6 +165,42 @@ describe("Telegram presentation renderer", () => {
         modifiers: [{ id: 302, menu_group_id: 21, quantity: 1 }],
       },
     });
+    const longMenu = capture("menu", {
+      vendorName: "Lagos Bistro",
+      page: 0,
+      menu: Array.from({ length: 12 }, (_, idx) => ({
+        item_id: idx + 1,
+        name: `Dish ${idx + 1}`,
+        price: 250000,
+        currency: "NGN",
+      })),
+    });
+    expect(longMenu.output.text).toContain(
+      "Lagos Bistro · Page 1/3 (12 items)",
+    );
+    expect(longMenu.output.text).toContain("5. Dish 5");
+    expect(longMenu.output.text).not.toContain("6. Dish 6");
+    expect(longMenu.actions).toContainEqual({ type: "menuPage", page: 1 });
+    expect(
+      longMenu.actions.some((a) => a.type === "menuPage" && a.page === -1),
+    ).toBe(false);
+
+    const menuPage1 = capture("menu", {
+      vendorName: "Lagos Bistro",
+      page: 1,
+      menu: Array.from({ length: 12 }, (_, idx) => ({
+        item_id: idx + 1,
+        name: `Dish ${idx + 1}`,
+        price: 250000,
+        currency: "NGN",
+      })),
+    });
+    expect(menuPage1.output.text).toContain("Page 2/3");
+    expect(menuPage1.output.text).toContain("6. Dish 6");
+    expect(menuPage1.output.text).toContain("10. Dish 10");
+    expect(menuPage1.output.text).not.toContain("11. Dish 11");
+    expect(menuPage1.actions).toContainEqual({ type: "menuPage", page: 0 });
+    expect(menuPage1.actions).toContainEqual({ type: "menuPage", page: 2 });
   });
 
   it("renders cart indices including zero removal, vouchers, and prompts safely", () => {
@@ -432,10 +486,21 @@ describe("Telegram presentation renderer", () => {
     expect(cancelled.output.text.toLowerCase()).toContain("cancelled");
   });
 
-  it("drives the full grammY ordering flow end-to-end with the real presentation renderer", async () => {
+  it.each([1, 2, "live", "cart"])("menu flow: %s", async (count) => {
     const dir = mkdtempSync(join(tmpdir(), "pres-"));
     const cfg = loadConfig({
-      SQLITE_PATH: join(dir, "db"),
+      ...(typeof count === "string"
+        ? {
+            CHOWDECK_ENV: "production",
+            CHOWDECK_LIVE_READ_ONLY: count === "live" ? "true" : "false",
+            CHOWDECK_LIVE_CART: count === "cart" ? "true" : "false",
+            TELEGRAM_ALLOWED_USER_IDS: "42",
+          }
+        : {}),
+      SQLITE_PATH:
+        typeof count === "string"
+          ? "./data/live-readonly.sqlite"
+          : join(dir, "db"),
       PUBLIC_BASE_URL: "https://example.org",
       TELEGRAM_BOT_TOKEN: "mock",
       ENCRYPTION_ACTIVE_KEY_ID: "a",
@@ -443,11 +508,11 @@ describe("Telegram presentation renderer", () => {
         a: Buffer.alloc(32, 7).toString("base64"),
       }),
     });
-    const db = await openStorage(cfg);
+    const db = await openStorage({ ...cfg, SQLITE_PATH: join(dir, "db") });
     try {
       const owner = {
         user_id: "tg-42",
-        environment: "sandbox",
+        environment: cfg.CHOWDECK_ENV,
         provider: "chowdeck",
       } as const;
       await db.transaction(owner, async (r) => {
@@ -463,17 +528,25 @@ describe("Telegram presentation renderer", () => {
           access_expires_at: 9999999999999,
           updated_at: 1,
           refresh_in_progress: 0,
-          scopes: "mock",
+          scopes: count === "cart" ? "cart:write" : "mock",
         });
       });
 
       let cart: Args | null = null;
+      let failSearch = false;
       let confirmed = 0;
+      const calls: string[] = [];
       const call: Call = async (name, args) => {
+        calls.push(name);
         switch (name) {
           case "get_saved_addresses":
-            return [{ id: 1, tag: "Home", street: "10 Admiralty Way" }];
+            return [
+              { id: 1, tag: "Home", street: "10 Admiralty Way", city: "Lagos" },
+              { id: 2, tag: "Office", street: "20 Admiralty Way" },
+            ].slice(0, typeof count === "string" ? 1 : Number(count));
           case "search_restaurants":
+            expect(args.address_id).toBe(1);
+            if (failSearch) throw Error("Temporary failure");
             return [{ id: 2, name: "Mama Put" }];
           case "get_restaurant_menu":
             return {
@@ -482,6 +555,30 @@ describe("Telegram presentation renderer", () => {
               items: [{ item_id: 3, name: "Jollof", price: 100000 }],
             };
           case "get_cart":
+            if (count === "cart") {
+              const line = (cart?.items as Args[] | undefined)?.[0];
+              if (!line?.quantity)
+                return normalizeCart({ cart_items: [], bag_information: {} });
+              return normalizeCart({
+                id: 4,
+                vendor_id: 2,
+                address_id: 1,
+                currency: "NGN",
+                total_price: 550000 * Number(line.quantity),
+                customer_vendor_note: null,
+                customer_delivery_note: null,
+                cart_items: [
+                  {
+                    ...line,
+                    pack_reference: "pack",
+                    menu_group_id: null,
+                    name: "Caribbean Fried  Rice ",
+                    price_per_quantity: 550000,
+                  },
+                ],
+                bag_information: {},
+              });
+            }
             return cart;
           case "create_cart":
           case "update_cart":
@@ -526,25 +623,38 @@ describe("Telegram presentation renderer", () => {
         }
       };
 
-      const orders = ordering(db, (_, job) => job("g1", call), "sandbox");
+      const orders = ordering(
+        db,
+        (_, job) => job("g1", call),
+        cfg.CHOWDECK_ENV,
+      );
+      const origin =
+        typeof count === "string"
+          ? "https://api.chowdeck.com"
+          : "https://console-api.chowdeck.com";
+      const scopes_supported = [
+        "cart:write",
+        "addresses:read",
+        "catalog:read",
+        "orders:read",
+      ];
       const auth = oauth(
         db,
         cfg,
         await discover(cfg, async (url) =>
           String(url).includes("protected-resource")
             ? Response.json({
-                resource: "https://console-api.chowdeck.com/mcp",
-                authorization_servers: ["https://console-api.chowdeck.com"],
-                scopes_supported: ["addresses:read"],
+                resource: origin + "/mcp",
+                authorization_servers: [origin],
+                scopes_supported,
               })
             : Response.json({
-                issuer: "https://console-api.chowdeck.com",
-                authorization_endpoint:
-                  "https://console-api.chowdeck.com/oauth/authorize",
-                token_endpoint: "https://console-api.chowdeck.com/oauth/token",
+                issuer: origin,
+                authorization_endpoint: origin + "/oauth/authorize",
+                token_endpoint: origin + "/oauth/token",
                 client_id_metadata_document_supported: true,
                 code_challenge_methods_supported: ["S256"],
-                scopes_supported: ["addresses:read"],
+                scopes_supported,
               }),
         ),
       );
@@ -566,7 +676,28 @@ describe("Telegram presentation renderer", () => {
         username: "delvry_bot",
       } as typeof bot.botInfo;
 
+      const removed: number[] = [];
+      let helper = 900;
+      const alerts: string[] = [];
       bot.api.config.use(async (_, method, payload) => {
+        if (
+          method === "answerCallbackQuery" &&
+          "show_alert" in payload &&
+          payload.show_alert &&
+          "text" in payload
+        )
+          alerts.push(String(payload.text));
+        if (method === "deleteMessage" && "message_id" in payload)
+          removed.push(Number(payload.message_id));
+        if (
+          method === "sendMessage" &&
+          "reply_markup" in payload &&
+          payload.reply_markup &&
+          "force_reply" in payload.reply_markup
+        ) {
+          expect(payload.reply_markup.force_reply).toBe(true);
+          return { ok: true, result: { message_id: ++helper } as never };
+        }
         if (method === "editMessageText" && "text" in payload) {
           edits++;
           const markup = (
@@ -661,15 +792,64 @@ describe("Telegram presentation renderer", () => {
       await cmd("/home");
       const homeMsgId = last().id;
       await click("Search Food");
+      if (count === 2) {
+        expect(helper).toBe(900);
+        await click("10 Admiralty Way");
+      }
+      expect(helper).toBe(901);
       expect(last().id).toBe(homeMsgId);
       await click("← Back");
+      expect(removed).toEqual([901]);
       expect(last().id).toBe(homeMsgId);
+      if (count === 2) {
+        expect(last().text).toContain("Saved Delivery Addresses");
+        await click("← Back");
+      }
       expect(last().text).toContain("Chowdeck Menu");
+      expect(last().text).toContain("Delivery area: Lagos");
       await click("Addresses");
       expect(last().id).toBe(homeMsgId);
       await click("10 Admiralty Way");
       expect(last().id).toBe(homeMsgId);
+      const searchText = (id: number, target?: number) =>
+        bot.handleUpdate({
+          update_id: ++updateId,
+          message: {
+            date: 1,
+            from,
+            chat,
+            message_id: id,
+            text: "Jollof Rice",
+            reply_to_message:
+              target === undefined
+                ? undefined
+                : {
+                    date: 1,
+                    chat,
+                    message_id: target,
+                    reply_to_message: undefined,
+                  },
+          },
+        });
+      await click("Search Food");
+      await searchText(501, 901);
+      expect(removed).toEqual([901]);
+      failSearch = true;
+      await searchText(510, 902);
+      expect(removed).toEqual([901]);
+      expect(last().text).toContain("Request failed");
+      sent.pop();
+      failSearch = false;
+      await searchText(502, 902);
+      expect(last().id).toBe(homeMsgId);
+      expect(last().text).toContain("Restaurants");
+      expect(removed).toEqual([901, 902, 502]);
+      await click("New Search");
+      await searchText(503);
+      expect(last().text).toContain("Restaurants");
+      expect(removed).toEqual([901, 902, 502, 903, 503]);
       await cmd("/search jollof");
+      expect(removed).toContain(101);
       const browseMsgId = last().id;
       await click("Mama Put");
       expect(last().id).toBe(browseMsgId);
@@ -679,7 +859,36 @@ describe("Telegram presentation renderer", () => {
       expect(last().text).toContain("Restaurants");
       await click("Mama Put");
       expect(last().id).toBe(browseMsgId);
-      await click("Add Jollof");
+      await click("1. Jollof");
+      if (count === "cart") {
+        expect(calls).toContain("create_cart");
+        expect(last().text).toContain("Caribbean Fried Rice ×1");
+        await click("1 · ➕");
+        expect(calls).toContain("update_cart");
+        expect(last().text).toContain("Caribbean Fried Rice ×2");
+        expect(last().text).toContain("₦11,000.00");
+        await click("1 · ➖");
+        expect(last().text).toContain("Caribbean Fried Rice ×1");
+        await click("Checkout");
+        expect(alerts[0]).toContain("disabled");
+        await click("1 · 🗑️");
+        expect(last().text).toContain("Your cart is empty");
+        expect(calls).not.toContain("get_payment_options");
+        expect(confirmed).toBe(0);
+        return;
+      }
+      if (count === "live") {
+        await click("Cart");
+        await click("Checkout");
+        expect(alerts).toHaveLength(3);
+        expect(alerts[0]).toContain("read-only");
+        expect(alerts[2]).toContain("disabled");
+        expect(calls).not.toContain("get_cart");
+        expect(cart).toBeNull();
+        await click("← Back");
+        expect(last().text).toContain("Restaurants");
+        return;
+      }
       expect(last().id).toBe(browseMsgId);
       await click("Checkout");
       expect(last().id).toBe(browseMsgId);

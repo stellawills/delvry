@@ -39,9 +39,11 @@ export async function discover(config: Config, request = fetch) {
       authorization_response_iss_parameter_supported: z.boolean().optional(),
     })
     .parse(a);
+  const liveScopes = ["addresses:read", "catalog:read", "orders:read"];
+  if (config.CHOWDECK_LIVE_CART === "true") liveScopes.push("cart:write");
   const requested = (
     config.CHOWDECK_ENV === "production"
-      ? ["addresses:read", "catalog:read", "orders:read"]
+      ? liveScopes
       : [
           "addresses:read",
           "addresses:write",
@@ -57,7 +59,8 @@ export async function discover(config: Config, request = fetch) {
   );
   if (
     !requested.length ||
-    (config.CHOWDECK_ENV === "production" && requested.length !== 3) ||
+    (config.CHOWDECK_ENV === "production" &&
+      requested.length !== liveScopes.length) ||
     !protectedResource.authorization_servers.includes(origin) ||
     !metadata.code_challenge_methods_supported.includes("S256")
   )

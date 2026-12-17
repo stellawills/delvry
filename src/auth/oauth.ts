@@ -298,7 +298,13 @@ export function oauth(db: Storage, cfg: Config, d: Discovery, request = fetch) {
       }
       const mcp =
         clients.get(id) ??
-        client(d.resource, String(row.access_token_enc), request);
+        client(
+          d.resource,
+          String(row.access_token_enc),
+          request,
+          cfg.CHOWDECK_LIVE_CART === "true" &&
+            String(row.scopes).split(" ").includes("cart:write"),
+        );
       clients.set(id, mcp);
       try {
         return await job(mcp, String(row.scopes), filter.generation);
