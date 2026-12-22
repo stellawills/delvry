@@ -1,9 +1,27 @@
 import { InlineKeyboard } from "grammy";
-import { money } from "../../core/currency.js";
-import type { Args } from "../../providers/chowdeck.js";
-import type { Action, Renderer } from "./commands.js";
+import { DEFAULT_CURRENCIES, money } from "../../core/currency.js";
+import {
+  FULL_CAPABILITIES,
+  type Args,
+  type EntityId,
+  type ProviderCapabilities,
+} from "../../providers/types.js";
+import type { Action, RenderContext, Renderer } from "./commands.js";
 
 type RecordLike = Record<string, unknown>;
+type ResolvedContext = {
+  readonly providerName: string;
+  readonly capabilities: ProviderCapabilities;
+  readonly supportedCurrencies: ReadonlySet<string>;
+};
+
+function resolveContext(context?: RenderContext): ResolvedContext {
+  return {
+    providerName: context?.providerName ?? "Chowdeck",
+    capabilities: context?.capabilities ?? FULL_CAPABILITIES,
+    supportedCurrencies: context?.supportedCurrencies ?? DEFAULT_CURRENCIES,
+  };
+}
 
 const DIVIDER = "━━━━━━━━━━━━━━";
 const MAX_TEXT_LENGTH = 4000;
@@ -26,6 +44,13 @@ function asPositiveInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0
     ? value
     : undefined;
+}
+
+function asEntityId(value: unknown): EntityId | undefined {
+  const numeric = asPositiveInt(value);
+  if (numeric !== undefined) return numeric;
+  const text = asString(value);
+  return text && text.length <= 128 ? text : undefined;
 }
 
 function asNonNegativeInt(value: unknown): number | undefined {
@@ -75,6 +100,7 @@ function shortPrice(formatted: string | undefined): string | undefined {
 function formatMoneySafe(
   amount: unknown,
   currency: unknown,
+  allowedCurrencies: ReadonlySet<string> = DEFAULT_CURRENCIES,
 ): string | undefined {
   if (
     typeof amount !== "number" ||
@@ -83,7 +109,7 @@ function formatMoneySafe(
   )
     return undefined;
   try {
-    return money(amount, currency);
+    return money(amount, currency, allowedCurrencies);
   } catch {
     return undefined;
   }
@@ -138,8 +164,8 @@ function describeAddress(entry: RecordLike): string {
   ].filter((part): part is string => Boolean(part));
   const unique = [...new Set(parts)];
   if (unique.length > 0) return unique.join(", ");
-  const id = asPositiveInt(entry.id);
-  return id ? `Address #${id}` : "Saved address";
+  const id = asEntityId(entry.id);
+  return id !== undefined ? `Address #${id}` : "Saved address";
 }
 
 function extractResolvedAddressFields(data: unknown): Args | undefined {
@@ -189,8 +215,8 @@ function extractResolvedAddressFields(data: unknown): Args | undefined {
 }
 
 type BuiltModifier = {
-  id: number;
-  menu_group_id: number;
+  id: EntityId;
+  menu_group_id: EntityId;
   quantity: number;
   label?: string;
 };
@@ -202,7 +228,7 @@ type MenuItemVariant = {
 
 function buildMenuItemVariants(
   entry: RecordLike,
-  itemId: number,
+  itemId: EntityId,
   name: string,
 ): { variants: MenuItemVariant[]; modifierSummary?: string } {
   const packRef = asString(entry.pack_reference)?.slice(0, 100);
@@ -220,9 +246,9 @@ function buildMenuItemVariants(
     "modifiers",
   ]);
   const requiredGroups: Array<{
-    groupId: number;
+    groupId: EntityId;
     min: number;
-    options: Array<{ id: number; groupId: number; name: string }>;
+    options: Array<{ id: EntityId; groupId: EntityId; name: string }>;
   }> = [];
 
   for (const rawGroup of groupsRaw) {
@@ -235,26 +261,27 @@ function buildMenuItemVariants(
     ]);
     if (optionsRaw.length === 0) continue;
     const groupId =
-      asPositiveInt(rawGroup.menu_group_id) ?? asPositiveInt(rawGroup.id);
-    if (!groupId) continue;
+      asEntityId(rawGroup.menu_group_id) ?? asEntityId(rawGroup.id);
+    if (groupId === undefined) continue;
     const min =
       asNonNegativeInt(rawGroup.min_selection) ??
       asNonNegativeInt(rawGroup.min) ??
       (rawGroup.required === true || rawGroup.is_required === true ? 1 : 0);
     if (min <= 0) continue;
 
-    const options: Array<{ id: number; groupId: number; name: string }> = [];
+    const options: Array<{ id: EntityId; groupId: EntityId; name: string }> =
+      [];
     for (const rawOpt of optionsRaw) {
       if (!isRecord(rawOpt)) continue;
       if (rawOpt.available === false || rawOpt.in_stock === false) continue;
       const optId =
-        asPositiveInt(rawOpt.id) ??
-        asPositiveInt(rawOpt.option_id) ??
-        asPositiveInt(rawOpt.modifier_id);
-      if (!optId) continue;
+        asEntityId(rawOpt.id) ??
+        asEntityId(rawOpt.option_id) ??
+        asEntityId(rawOpt.modifier_id);
+      if (optId === undefined) continue;
       options.push({
         id: optId,
-        groupId: asPositiveInt(rawOpt.menu_group_id) ?? groupId,
+        groupId: asEntityId(rawOpt.menu_group_id) ?? groupId,
         name: asString(rawOpt.name) ?? asString(rawOpt.title) ?? `#${optId}`,
       });
     }
@@ -369,8 +396,8 @@ function formatItemModifiers(rawModifiers: unknown): string | undefined {
 }
 
 function deliveryArea(record: RecordLike) {
-  const id = asPositiveInt(record.address);
-  if (!id) return "📍 Delivery area: Tap Addresses to pick one";
+  const id = asEntityId(record.address);
+  if (id === undefined) return "📍 Delivery area: Tap Addresses to pick one";
   const address = record.selectedAddress;
   if (isRecord(address) && address.id === id) {
     const place = (value: unknown) =>
@@ -393,15 +420,21 @@ function deliveryArea(record: RecordLike) {
   return "📍 Delivery area unavailable. Tap Addresses to check.";
 }
 
-function renderHome(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderHome(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const record = isRecord(data) ? data : {};
   const linked = record.linked !== false;
   const aiAvailable = Boolean(record.aiAvailable);
   const aiEnabled = Boolean(record.aiEnabled);
   const hasUnresolved = Boolean(record.hasUnresolved);
+  const caps = ctx.capabilities;
+  const discoveryOnly = !caps.cart && !caps.checkout;
 
   const lines = [
-    "🍽️ delvry — Chowdeck Menu",
+    `🍽️ delvry — ${ctx.providerName} Menu`,
     DIVIDER,
     linked ? "✅ Account: Connected" : "🔒 Account: Not connected",
     deliveryArea(record),
@@ -409,6 +442,11 @@ function renderHome(data: unknown, bind: Parameters<Renderer>[1]) {
       ? `✨ AI Assistant: ${aiEnabled ? "Enabled" : "Off"}`
       : "✨ AI Assistant: Command mode",
   ];
+  if (discoveryOnly) {
+    lines.push(
+      "ℹ️ Discovery mode: browse menus and prices (in-chat checkout unavailable).",
+    );
+  }
   if (hasUnresolved) {
     lines.push(
       "",
@@ -417,25 +455,38 @@ function renderHome(data: unknown, bind: Parameters<Renderer>[1]) {
   }
   lines.push("", "Tap a button below to browse and order:");
 
-  const kb = new InlineKeyboard()
-    .text("📍 Addresses", bind({ type: "command", name: "address" }))
-    .text("🔍 Search Food", bind({ type: "prompt", field: "search" }))
-    .row()
-    .text("🛒 My Cart", bind({ type: "command", name: "cart" }))
-    .text("🎟️ Vouchers", bind({ type: "command", name: "vouchers" }))
-    .row()
-    .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
-    .text("🛵 Track Orders", bind({ type: "command", name: "track" }))
-    .row()
-    .text("🔁 Reorder", bind({ type: "command", name: "reorder" }))
-    .text("✨ AI Mode", bind({ type: "command", name: "ai" }))
-    .row()
-    .text("🗑️ Delete Data", bind({ type: "command", name: "delete_data" }));
+  const buttons: Array<[string, Action]> = [];
+  if (caps.addresses)
+    buttons.push(["📍 Addresses", { type: "command", name: "address" }]);
+  if (caps.search)
+    buttons.push(["🔍 Search Food", { type: "prompt", field: "search" }]);
+  if (caps.cart)
+    buttons.push(["🛒 My Cart", { type: "command", name: "cart" }]);
+  if (caps.vouchers)
+    buttons.push(["🎟️ Vouchers", { type: "command", name: "vouchers" }]);
+  if (caps.checkout)
+    buttons.push(["💳 Checkout", { type: "command", name: "checkout" }]);
+  if (caps.tracking)
+    buttons.push(["🛵 Track Orders", { type: "command", name: "track" }]);
+  if (caps.reorder)
+    buttons.push(["🔁 Reorder", { type: "command", name: "reorder" }]);
+  buttons.push(["✨ AI Mode", { type: "command", name: "ai" }]);
+  buttons.push(["🗑️ Delete Data", { type: "command", name: "delete_data" }]);
+
+  const kb = new InlineKeyboard();
+  buttons.forEach(([text, action], index) => {
+    kb.text(text, bind(action));
+    if (index % 2 === 1 && index < buttons.length - 1) kb.row();
+  });
 
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
-function renderAddresses(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderAddresses(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const list = extractArray(data, [
     "addresses",
     "saved_addresses",
@@ -448,8 +499,8 @@ function renderAddresses(data: unknown, bind: Parameters<Renderer>[1]) {
   let count = 0;
   for (const raw of list) {
     if (!isRecord(raw)) continue;
-    const id = asPositiveInt(raw.id);
-    if (!id) continue;
+    const id = asEntityId(raw.id);
+    if (id === undefined) continue;
     count++;
     const icon = addressIcon(raw);
     const desc = describeAddress(raw);
@@ -463,15 +514,19 @@ function renderAddresses(data: unknown, bind: Parameters<Renderer>[1]) {
   }
 
   if (count === 0) {
-    lines.push("No saved addresses yet. Add one below to start ordering!");
+    lines.push(
+      ctx.capabilities.addressWrite
+        ? "No saved addresses yet. Add one below to start ordering!"
+        : `No saved addresses found in ${ctx.providerName}.`,
+    );
   } else {
     lines.push("", "Tap an address to deliver there:");
   }
 
-  kb.text("➕ Add Address", bind({ type: "prompt", field: "address" })).text(
-    "← Back",
-    bind({ type: "back" }),
-  );
+  if (ctx.capabilities.addressWrite) {
+    kb.text("➕ Add Address", bind({ type: "prompt", field: "address" }));
+  }
+  kb.text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -581,7 +636,11 @@ function renderSelected(data: unknown, bind: Parameters<Renderer>[1]) {
   };
 }
 
-function renderResults(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderResults(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const record = isRecord(data) ? data : {};
   const page = asNonNegativeInt(record.page) ?? 0;
   const results = Array.isArray(record.results) ? record.results : [];
@@ -597,8 +656,8 @@ function renderResults(data: unknown, bind: Parameters<Renderer>[1]) {
   let count = 0;
   for (const raw of results) {
     if (!isRecord(raw)) continue;
-    const id = asPositiveInt(raw.id) ?? asPositiveInt(raw.vendor_id);
-    if (!id) continue;
+    const id = asEntityId(raw.id) ?? asEntityId(raw.vendor_id);
+    if (id === undefined) continue;
     count++;
     const name =
       asString(raw.name) ?? asString(raw.vendor_name) ?? `Restaurant #${id}`;
@@ -610,8 +669,13 @@ function renderResults(data: unknown, bind: Parameters<Renderer>[1]) {
       asString(raw.delivery_time) ??
       asString(raw.estimated_delivery_time);
     if (eta) meta.push(`⏱️ ${eta}`);
-    const fee = formatMoneySafe(raw.delivery_fee, raw.currency);
+    const fee = formatMoneySafe(
+      raw.delivery_fee,
+      raw.currency,
+      ctx.supportedCurrencies,
+    );
     if (fee) meta.push(`🛵 ${fee}`);
+    else if (!ctx.capabilities.checkout) meta.push("🛵 Fee unknown");
     if (raw.is_open === false) meta.push("🔴 Closed");
 
     const num = page * PAGE_SIZE + count;
@@ -635,20 +699,26 @@ function renderResults(data: unknown, bind: Parameters<Renderer>[1]) {
     kb.row();
   }
 
-  kb.text("🔍 New Search", bind({ type: "prompt", field: "search" }))
-    .text("🛒 Cart", bind({ type: "command", name: "cart" }))
-    .text("← Back", bind({ type: "back" }));
+  kb.text("🔍 New Search", bind({ type: "prompt", field: "search" }));
+  if (ctx.capabilities.cart) {
+    kb.text("🛒 Cart", bind({ type: "command", name: "cart" }));
+  }
+  kb.text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
-function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderMenu(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const isEnvelope =
     isRecord(data) &&
     "menu" in data &&
     ("page" in data || "vendorName" in data || "category" in data);
   const rawMenu = isEnvelope ? data.menu : data;
   const requestedPage = isEnvelope ? (asNonNegativeInt(data.page) ?? 0) : 0;
-  const activeCategory = isEnvelope ? asPositiveInt(data.category) : undefined;
+  const activeCategory = isEnvelope ? asEntityId(data.category) : undefined;
   const envelopeVendorName = isEnvelope ? asString(data.vendorName) : undefined;
 
   const record = isRecord(rawMenu) ? rawMenu : undefined;
@@ -661,7 +731,7 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
   const categoriesRaw = record
     ? extractArray(record, ["categories", "menu_categories"])
     : [];
-  const categories: Array<{ id: number; name: string }> = [];
+  const categories: Array<{ id: EntityId; name: string }> = [];
   const itemsRaw: unknown[] = [];
 
   if (Array.isArray(rawMenu)) {
@@ -674,21 +744,20 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
 
   for (const rawCat of categoriesRaw) {
     if (!isRecord(rawCat)) continue;
-    const id =
-      asPositiveInt(rawCat.id) ?? asPositiveInt(rawCat.menu_category_id);
+    const id = asEntityId(rawCat.id) ?? asEntityId(rawCat.menu_category_id);
     const name = asString(rawCat.name) ?? asString(rawCat.title);
-    if (id && name) categories.push({ id, name });
+    if (id !== undefined && name) categories.push({ id, name });
     const nested = extractArray(rawCat, ["items", "menu_items", "menus"]);
     if (itemsRaw.length === 0 && nested.length > 0) {
       itemsRaw.push(...nested);
     }
   }
 
-  const validItems: Array<{ raw: RecordLike; itemId: number }> = [];
+  const validItems: Array<{ raw: RecordLike; itemId: EntityId }> = [];
   for (const rawItem of itemsRaw) {
     if (!isRecord(rawItem)) continue;
-    const itemId = asPositiveInt(rawItem.item_id) ?? asPositiveInt(rawItem.id);
-    if (itemId) validItems.push({ raw: rawItem, itemId });
+    const itemId = asEntityId(rawItem.item_id) ?? asEntityId(rawItem.id);
+    if (itemId !== undefined) validItems.push({ raw: rawItem, itemId });
   }
 
   const totalItems = validItems.length;
@@ -738,6 +807,7 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
     const price = formatMoneySafe(
       rawItem.price ?? rawItem.unit_price ?? rawItem.amount,
       itemCurrency,
+      ctx.supportedCurrencies,
     );
     const compactPrice = shortPrice(price);
     const desc = asString(rawItem.description);
@@ -746,10 +816,13 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
 
     const { variants, modifierSummary } = unavailable
       ? { variants: [], modifierSummary: "🚫 Sold out" }
-      : buildMenuItemVariants(rawItem, itemId, name);
+      : ctx.capabilities.cart
+        ? buildMenuItemVariants(rawItem, itemId, name)
+        : { variants: [], modifierSummary: undefined };
 
     lines.push("", `${num}. ${name}${unavailable ? " (Sold out)" : ""}`);
     if (price) lines.push(`   💰 ${price}`);
+    else if (!ctx.capabilities.cart) lines.push("   💰 Price unavailable");
     if (desc) lines.push(`   ${truncateWords(desc, 76)}`);
     if (modifierSummary) lines.push(`   ↳ ${modifierSummary}`);
 
@@ -782,19 +855,31 @@ function renderMenu(data: unknown, bind: Parameters<Renderer>[1]) {
     kb.row();
   }
 
-  kb.text("🛒 Cart", bind({ type: "command", name: "cart" }))
-    .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
-    .text("← Back", bind({ type: "back" }));
+  if (ctx.capabilities.cart) {
+    kb.text("🛒 Cart", bind({ type: "command", name: "cart" }));
+  }
+  if (ctx.capabilities.checkout) {
+    kb.text("💳 Checkout", bind({ type: "command", name: "checkout" }));
+  }
+  kb.text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
-function renderCart(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderCart(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const record = isRecord(data) ? data : {};
-  const vendorId = asPositiveInt(record.vendor_id);
+  const vendorId = asEntityId(record.vendor_id);
   const vendorName = asString(record.vendor_name);
   const currency = asString(record.currency);
   const items = Array.isArray(record.items) ? record.items : [];
-  const totalFormatted = formatMoneySafe(record.total, currency);
+  const totalFormatted = formatMoneySafe(
+    record.total,
+    currency,
+    ctx.supportedCurrencies,
+  );
   const vendorNote = asString(record.customer_vendor_note);
   const deliveryNote = asString(record.customer_delivery_note);
 
@@ -826,15 +911,16 @@ function renderCart(data: unknown, bind: Parameters<Renderer>[1]) {
 
   items.forEach((raw, index) => {
     if (!isRecord(raw)) return;
-    const itemId = asPositiveInt(raw.item_id) ?? asPositiveInt(raw.id);
+    const itemId = asEntityId(raw.item_id) ?? asEntityId(raw.id);
     const qty = asNonNegativeInt(raw.quantity) ?? 1;
     const name =
       asString(raw.name) ??
       asString(raw.title) ??
-      (itemId ? `Item #${itemId}` : `Item #${index + 1}`);
+      (itemId !== undefined ? `Item #${itemId}` : `Item #${index + 1}`);
     const itemPrice = formatMoneySafe(
       raw.total ?? raw.subtotal ?? raw.price,
       currency,
+      ctx.supportedCurrencies,
     );
     const modText = formatItemModifiers(raw.modifiers);
     lines.push(
@@ -880,7 +966,11 @@ function renderCart(data: unknown, bind: Parameters<Renderer>[1]) {
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
-function renderVouchers(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderVouchers(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const record = isRecord(data) ? data : {};
   const currency = asString(record.currency);
   const offers = extractArray(record.offers, ["offers", "vouchers", "data"]);
@@ -905,6 +995,7 @@ function renderVouchers(data: unknown, bind: Parameters<Renderer>[1]) {
       const amount = formatMoneySafe(
         raw.amount ?? raw.value ?? raw.discount,
         asString(raw.currency) ?? currency,
+        ctx.supportedCurrencies,
       );
       const desc = asString(raw.description) ?? asString(raw.title);
       lines.push(
@@ -935,6 +1026,7 @@ function renderVouchers(data: unknown, bind: Parameters<Renderer>[1]) {
       const balance = formatMoneySafe(
         raw.balance ?? raw.amount ?? raw.value,
         asString(raw.currency) ?? currency,
+        ctx.supportedCurrencies,
       );
       lines.push(`• ${code}${balance ? ` — ${balance}` : ""}`);
       if (balanceCodes.length <= MAX_LIST_BUTTONS) {
@@ -965,7 +1057,11 @@ function renderVouchers(data: unknown, bind: Parameters<Renderer>[1]) {
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
-function renderPrompt(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderPrompt(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const record = isRecord(data) ? data : {};
   const field = asString(record.field) ?? "";
   const question = asString(record.question);
@@ -1013,7 +1109,7 @@ function renderPrompt(data: unknown, bind: Parameters<Renderer>[1]) {
       text = [
         "🧾 Verify Order ID",
         DIVIDER,
-        "↩️ Reply directly to this message with the Chowdeck order ID from your order history so we can verify ownership and attach live tracking.",
+        `↩️ Reply directly to this message with the ${ctx.providerName} order ID from your order history so we can verify ownership and attach live tracking.`,
       ].join("\n");
       break;
     case "answer":
@@ -1038,7 +1134,7 @@ type PaymentOption =
   | { kind: "wallet"; label: string; balance?: string; eligible: boolean }
   | {
       kind: "card";
-      id: number;
+      id: EntityId;
       label: string;
       eligible: boolean;
       canSplit: boolean;
@@ -1047,6 +1143,7 @@ type PaymentOption =
 function extractPaymentOptions(
   rawOptions: unknown,
   currency: string | undefined,
+  allowedCurrencies: ReadonlySet<string>,
 ): PaymentOption[] {
   const result: PaymentOption[] = [];
 
@@ -1058,10 +1155,10 @@ function extractPaymentOptions(
 
   const parseCard = (obj: RecordLike, walletAvailable: boolean) => {
     const id =
-      asPositiveInt(obj.id) ??
-      asPositiveInt(obj.card_id) ??
-      asPositiveInt(obj.payment_method_id);
-    if (!id) return;
+      asEntityId(obj.id) ??
+      asEntityId(obj.card_id) ??
+      asEntityId(obj.payment_method_id);
+    if (id === undefined) return;
     const brand = asString(obj.brand) ?? asString(obj.card_type) ?? "Card";
     const last4 = asString(obj.last4) ?? asString(obj.last_4);
     const cardLabel =
@@ -1104,10 +1201,11 @@ function extractPaymentOptions(
           balance: formatMoneySafe(
             raw.balance,
             asString(raw.currency) ?? currency,
+            allowedCurrencies,
           ),
           eligible: isEligible(raw),
         });
-      } else if (method === "card" || asPositiveInt(raw.card_id)) {
+      } else if (method === "card" || asEntityId(raw.card_id) !== undefined) {
         parseCard(raw, walletAvailable);
       }
     }
@@ -1121,7 +1219,8 @@ function extractPaymentOptions(
       "methods",
       "payment_methods",
     ]);
-    if (list.length > 0) return extractPaymentOptions(list, currency);
+    if (list.length > 0)
+      return extractPaymentOptions(list, currency, allowedCurrencies);
 
     let walletAvailable = false;
     if (isRecord(rawOptions.wallet)) {
@@ -1133,6 +1232,7 @@ function extractPaymentOptions(
         balance: formatMoneySafe(
           rawOptions.wallet.balance,
           asString(rawOptions.wallet.currency) ?? currency,
+          allowedCurrencies,
         ),
         eligible,
       });
@@ -1146,7 +1246,11 @@ function extractPaymentOptions(
   return result;
 }
 
-function renderPayments(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderPayments(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const record = isRecord(data) ? data : {};
   const cartData = isRecord(record.cart) ? record.cart : {};
   const currency = asString(cartData.currency);
@@ -1162,18 +1266,26 @@ function renderPayments(data: unknown, bind: Parameters<Renderer>[1]) {
   const lines = ["💳 Choose Payment Method", DIVIDER];
   const vendorName = asString(cartData.vendor_name);
   if (vendorName) lines.push(`🏪 ${vendorName} · ${items.length} item(s)`);
-  const subtotalText = formatMoneySafe(cartTotal, currency);
+  const subtotalText = formatMoneySafe(
+    cartTotal,
+    currency,
+    ctx.supportedCurrencies,
+  );
   if (subtotalText) lines.push(`🛒 Cart: ${subtotalText}`);
-  const tipText = formatMoneySafe(tip, currency);
+  const tipText = formatMoneySafe(tip, currency, ctx.supportedCurrencies);
   if (tip > 0 && tipText) lines.push(`💵 Tip: ${tipText}`);
   if (codes.length > 0) lines.push(`🎟️ Vouchers: ${codes.join(", ")}`);
   const estTotal =
     cartTotal !== undefined
-      ? formatMoneySafe(cartTotal + tip, currency)
+      ? formatMoneySafe(cartTotal + tip, currency, ctx.supportedCurrencies)
       : undefined;
   if (estTotal) lines.push(`📊 Est. before fees: ${estTotal}`);
 
-  const options = extractPaymentOptions(record.options, currency);
+  const options = extractPaymentOptions(
+    record.options,
+    currency,
+    ctx.supportedCurrencies,
+  );
   const kb = new InlineKeyboard();
   let eligibleCount = 0;
 
@@ -1239,14 +1351,18 @@ function renderPayments(data: unknown, bind: Parameters<Renderer>[1]) {
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
-function renderCheckoutApproval(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderCheckoutApproval(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const record = isRecord(data) ? data : {};
   const cartData = isRecord(record.cart) ? record.cart : {};
   const amounts = isRecord(record.amounts) ? record.amounts : {};
   const currency = asString(record.currency);
   const totalText =
     asString(record.total) ??
-    formatMoneySafe(amounts.total, currency) ??
+    formatMoneySafe(amounts.total, currency, ctx.supportedCurrencies) ??
     "Unknown";
   const paymentLabel = asString(record.payment) ?? "Selected payment method";
   const expiryText = formatExpiry(record.expires);
@@ -1287,7 +1403,7 @@ function renderCheckoutApproval(data: unknown, bind: Parameters<Renderer>[1]) {
   const breakdownLines: string[] = [];
   for (const [key, value] of Object.entries(amounts)) {
     if (key === "total") continue;
-    const formatted = formatMoneySafe(value, currency);
+    const formatted = formatMoneySafe(value, currency, ctx.supportedCurrencies);
     if (formatted)
       breakdownLines.push(`• ${formatKeyLabel(key)}: ${formatted}`);
   }
@@ -1378,7 +1494,11 @@ function renderOrders(data: unknown, bind: Parameters<Renderer>[1]) {
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
-function renderHistory(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderHistory(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const list = Array.isArray(data) ? data : [];
   const lines = ["🔁 Past Orders — 1-Tap Reorder", DIVIDER];
   const kb = new InlineKeyboard();
@@ -1390,7 +1510,11 @@ function renderHistory(data: unknown, bind: Parameters<Renderer>[1]) {
     if (!key) continue;
     count++;
     const vendor = asString(raw.vendor) ?? "Order";
-    const total = formatMoneySafe(raw.total, raw.currency);
+    const total = formatMoneySafe(
+      raw.total,
+      raw.currency,
+      ctx.supportedCurrencies,
+    );
     lines.push(`${count}. 🍽️ ${vendor}${total ? ` — ${total}` : ""}`);
     if (count <= MAX_LIST_BUTTONS) {
       kb.text(
@@ -1486,11 +1610,15 @@ function renderTracking(data: unknown) {
   return { text: clamp(lines.join("\n")) };
 }
 
-function renderRecovery(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderRecovery(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const record = isRecord(data) ? data : {};
   const warning =
     asString(record.warning) ??
-    "Check Chowdeck order history or support. Placing another order could charge you twice.";
+    `Check ${ctx.providerName} order history or support. Placing another order could charge you twice.`;
   const orderId =
     typeof record.order === "string" || typeof record.order === "number"
       ? asString(String(record.order))
@@ -1505,7 +1633,7 @@ function renderRecovery(data: unknown, bind: Parameters<Renderer>[1]) {
     "",
     `🚨 ${warning}`,
     "",
-    "New checkouts are paused until resolved. Please check your Chowdeck app order history or support first:",
+    `New checkouts are paused until resolved. Please check your ${ctx.providerName} app order history or support first:`,
   ];
 
   const kb = new InlineKeyboard()
@@ -1517,7 +1645,7 @@ function renderRecovery(data: unknown, bind: Parameters<Renderer>[1]) {
 
   if (!orderId) {
     kb.text(
-      "☑️ Checked Chowdeck — No Order Placed",
+      `☑️ Checked ${ctx.providerName} — No Order Placed`,
       bind({ type: "checkedNoOrder" }),
     ).row();
   }
@@ -1554,7 +1682,11 @@ function renderDeleted(bind: Parameters<Renderer>[1]) {
   };
 }
 
-function renderAi(data: unknown, bind: Parameters<Renderer>[1]) {
+function renderAi(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
   const record = isRecord(data) ? data : {};
   const available = Boolean(record.available);
   const kb = new InlineKeyboard();
@@ -1591,7 +1723,7 @@ function renderAi(data: unknown, bind: Parameters<Renderer>[1]) {
         [
           "✨ AI Assistant",
           DIVIDER,
-          "🔒 Link your Chowdeck account first (/login) before enabling AI chat mode.",
+          `🔒 Link your ${ctx.providerName} account first (/login) before enabling AI chat mode.`,
           ...(destinationLines.length > 0 ? ["", ...destinationLines] : []),
         ].join("\n"),
       ),
@@ -1698,12 +1830,13 @@ function renderCancelled(bind: Parameters<Renderer>[1]) {
   };
 }
 
-export const render: Renderer = (model, bind) => {
+export const render: Renderer = (model, bind, context) => {
+  const ctx = resolveContext(context);
   switch (model.kind) {
     case "home":
-      return renderHome(model.data, bind);
+      return renderHome(model.data, bind, ctx);
     case "addresses":
-      return renderAddresses(model.data, bind);
+      return renderAddresses(model.data, bind, ctx);
     case "suggestions":
       return renderSuggestions(model.data, bind);
     case "resolved":
@@ -1711,35 +1844,35 @@ export const render: Renderer = (model, bind) => {
     case "selected":
       return renderSelected(model.data, bind);
     case "results":
-      return renderResults(model.data, bind);
+      return renderResults(model.data, bind, ctx);
     case "menu":
-      return renderMenu(model.data, bind);
+      return renderMenu(model.data, bind, ctx);
     case "cart":
-      return renderCart(model.data, bind);
+      return renderCart(model.data, bind, ctx);
     case "vouchers":
-      return renderVouchers(model.data, bind);
+      return renderVouchers(model.data, bind, ctx);
     case "prompt":
-      return renderPrompt(model.data, bind);
+      return renderPrompt(model.data, bind, ctx);
     case "payments":
-      return renderPayments(model.data, bind);
+      return renderPayments(model.data, bind, ctx);
     case "checkout":
-      return renderCheckoutApproval(model.data, bind);
+      return renderCheckoutApproval(model.data, bind, ctx);
     case "address":
       return renderAddressApproval(model.data, bind);
     case "orders":
       return renderOrders(model.data, bind);
     case "history":
-      return renderHistory(model.data, bind);
+      return renderHistory(model.data, bind, ctx);
     case "tracking":
       return renderTracking(model.data);
     case "recovery":
-      return renderRecovery(model.data, bind);
+      return renderRecovery(model.data, bind, ctx);
     case "delete":
       return renderDelete(model.data, bind);
     case "deleted":
       return renderDeleted(bind);
     case "ai":
-      return renderAi(model.data, bind);
+      return renderAi(model.data, bind, ctx);
     case "aiFallback":
       return renderAiFallback(model.data, bind);
     case "cancelled":

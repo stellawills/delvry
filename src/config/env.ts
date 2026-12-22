@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { resolve } from "node:path";
+import { validateChowdeckConfigRules } from "../providers/chowdeck.js";
+import { defaultProviders } from "../providers/registry.js";
+import { providerIdSchema, type ProviderId } from "../providers/types.js";
+
 const nonempty = z.string().trim().min(1);
 const keys = z.record(
   z.string().regex(/^[\w-]+$/),
@@ -10,6 +13,7 @@ const keys = z.record(
 );
 const schema = z
   .object({
+    DELIVERY_PROVIDER: providerIdSchema.default("chowdeck"),
     CHOWDECK_ENV: z.enum(["sandbox", "production"]).default("sandbox"),
     CHOWDECK_LIVE_READ_ONLY: z.enum(["true", "false"]).default("false"),
     CHOWDECK_LIVE_CART: z.enum(["true", "false"]).default("false"),
@@ -86,27 +90,9 @@ const schema = z
         message: "Invalid configuration",
       });
     const db = cfg.DATABASE_TYPE;
-    const live = cfg.CHOWDECK_ENV === "production";
-    const cart = cfg.CHOWDECK_LIVE_CART === "true";
-    if (
-      (cart && !live) ||
-      (cfg.CHOWDECK_LIVE_READ_ONLY === "true") !== (live && !cart)
-    )
-      invalid("CHOWDECK_LIVE_READ_ONLY");
-    if (live) {
-      if (cfg.TELEGRAM_ALLOWED_USER_IDS?.length !== 1)
-        invalid("TELEGRAM_ALLOWED_USER_IDS");
-      if (cfg.LLM_PROVIDER) invalid("LLM_PROVIDER");
-      if (db !== "sqlite") invalid("DATABASE_TYPE");
-      if (!cfg.ENCRYPTION_ACTIVE_KEY_ID) invalid("ENCRYPTION_ACTIVE_KEY_ID");
+    if (cfg.DELIVERY_PROVIDER === "chowdeck") {
+      validateChowdeckConfigRules(cfg, invalid);
     }
-    if (
-      db === "sqlite" &&
-      live !==
-        (resolve(cfg.SQLITE_PATH).toLowerCase() ===
-          resolve("data/live-readonly.sqlite").toLowerCase())
-    )
-      invalid("SQLITE_PATH");
     if (
       db === "sqlite"
         ? cfg.DATABASE_URL !== undefined
@@ -127,15 +113,22 @@ const schema = z
     if ((cfg.LLM_PROVIDER === "openai_compat") !== Boolean(cfg.LLM_BASE_URL))
       invalid("LLM_BASE_URL");
   });
-export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
+
+export function loadConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  registry: { has(id: ProviderId): boolean } = defaultProviders,
+) {
   const result = schema.safeParse(env);
   if (!result.success)
     throw new Error(
       "Invalid settings: " +
         result.error.issues.map((i) => i.path[0]).join(", "),
     );
+  if (!registry.has(result.data.DELIVERY_PROVIDER))
+    throw new Error("Invalid settings: DELIVERY_PROVIDER");
   return result.data;
 }
+
 export function publicConfig({
   CHOWDECK_ENV,
   DATABASE_TYPE,

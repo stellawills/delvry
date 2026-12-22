@@ -2,12 +2,124 @@ import { connect } from "./adapters.js";
 import { keyring } from "../security/crypto.js";
 import { migrate, columns, tables, primary, type Table } from "./migrations.js";
 import type { Config, Query, Owner, Row } from "./types.js";
+import {
+  providerEnvironmentSchema,
+  providerIdSchema,
+  type ProviderEnvironment,
+  type ProviderId,
+} from "../providers/types.js";
+
+const providerTables = tables.filter((t) => t !== "channel_users");
+const backupTables = [
+  "checkout_attempts",
+  "orders",
+  "checkout_guards",
+] as const;
+
+export type StorageScopeOptions =
+  | ProviderEnvironment
+  | {
+      readonly defaultEnvironment?: ProviderEnvironment;
+      readonly providerEnvironments?: Readonly<
+        Record<ProviderId, ProviderEnvironment>
+      >;
+    };
+
+function resolveStorageEnvironments(
+  config: Config,
+  scopeOptions?: StorageScopeOptions,
+) {
+  const defaultEnvironment = providerEnvironmentSchema.parse(
+    typeof scopeOptions === "string"
+      ? scopeOptions
+      : (scopeOptions?.defaultEnvironment ?? config.CHOWDECK_ENV),
+  );
+  const overrides = new Map<ProviderId, ProviderEnvironment>();
+  if (scopeOptions && typeof scopeOptions === "object") {
+    for (const [rawProvider, rawEnv] of Object.entries(
+      scopeOptions.providerEnvironments ?? {},
+    )) {
+      const provider = providerIdSchema.parse(rawProvider);
+      const env = providerEnvironmentSchema.parse(rawEnv);
+      if (env !== defaultEnvironment) overrides.set(provider, env);
+    }
+  }
+  const hasMixedEnvironments = overrides.size > 0;
+  const expectedEnvironment = (provider: ProviderId): ProviderEnvironment =>
+    overrides.get(providerIdSchema.parse(provider)) ?? defaultEnvironment;
+
+  const allowedEnvironments = new Set<ProviderEnvironment>([
+    defaultEnvironment,
+    ...overrides.values(),
+  ]);
+  const legacyArchiveContexts = [...allowedEnvironments]
+    .sort()
+    .map((env) => ["delvry-backup-v1", env] as const);
+  const archiveContext = hasMixedEnvironments
+    ? [
+        "delvry-backup-v2",
+        defaultEnvironment,
+        ...[...overrides.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([p, e]) => `${p}=${e}`),
+      ]
+    : ["delvry-backup-v1", defaultEnvironment];
+
+  function scopeFilter(provider?: ProviderId, alias = "") {
+    const prefix = alias ? alias + "." : "";
+    if (provider !== undefined) {
+      const parsed = providerIdSchema.parse(provider);
+      return {
+        sql: `${prefix}provider=? AND ${prefix}environment=?`,
+        args: [parsed, expectedEnvironment(parsed)] as Row[string][],
+      };
+    }
+    if (!hasMixedEnvironments) {
+      return {
+        sql: `${prefix}environment=?`,
+        args: [defaultEnvironment] as Row[string][],
+      };
+    }
+    const entries = [...overrides.entries()].sort(([a], [b]) =>
+      a.localeCompare(b),
+    );
+    const clauses = entries.map(
+      () => `(${prefix}provider=? AND ${prefix}environment=?)`,
+    );
+    const args: Row[string][] = [];
+    for (const [p, e] of entries) args.push(p, e);
+    const placeholders = entries.map(() => "?").join(",");
+    clauses.push(
+      `(${prefix}provider NOT IN (${placeholders}) AND ${prefix}environment=?)`,
+    );
+    for (const [p] of entries) args.push(p);
+    args.push(defaultEnvironment);
+    return { sql: `(${clauses.join(" OR ")})`, args };
+  }
+
+  return {
+    hasMixedEnvironments,
+    expectedEnvironment,
+    archiveContext,
+    legacyArchiveContexts,
+    scopeFilter,
+  };
+}
+
 export async function openStorage(
   config: Config,
   onLoss = () => {
     process.exitCode = 1;
   },
+  scopeOptions?: StorageScopeOptions,
 ) {
+  const {
+    hasMixedEnvironments,
+    expectedEnvironment,
+    archiveContext,
+    legacyArchiveContexts,
+    scopeFilter,
+  } = resolveStorageEnvironments(config, scopeOptions);
   const ring = keyring(config);
   let stopped = false;
   let timer: NodeJS.Timeout | undefined = undefined;
@@ -202,18 +314,34 @@ export async function openStorage(
         }
       }
     }
-    return { insert, list, update, remove, rotate };
+    async function hasOtherProviderRows() {
+      for (const t of providerTables) {
+        if (
+          (
+            await q(
+              "SELECT 1 FROM " +
+                t +
+                " WHERE user_id=? AND (provider<>? OR environment<>?) LIMIT 1",
+              [scope.user_id, scope.provider, scope.environment],
+            )
+          ).rows.length
+        )
+          return true;
+      }
+      return false;
+    }
+    return { insert, list, update, remove, rotate, hasOtherProviderRows };
   }
-  function transaction<T>(
+  async function transaction<T>(
     owner: Owner,
     job: (repo: ReturnType<typeof repository>) => Promise<T>,
   ) {
     const scope = {
       user_id: owner.user_id,
-      provider: owner.provider,
-      environment: owner.environment,
+      provider: providerIdSchema.parse(owner.provider),
+      environment: providerEnvironmentSchema.parse(owner.environment),
     };
-    if (scope.environment !== config.CHOWDECK_ENV)
+    if (scope.environment !== expectedEnvironment(scope.provider))
       throw Error("Wrong environment");
     return queue(() =>
       atomic(async () => {
@@ -227,11 +355,50 @@ export async function openStorage(
     );
   }
   // Offline operations share the application lock. No SQL dump or plaintext file.
-  const archiveContext = ["delvry-backup-v1", config.CHOWDECK_ENV];
-  function scopedRepo(user_id: string) {
+  function scopedRepo(
+    user_id: string,
+    provider: ProviderId,
+    environment: ProviderEnvironment = expectedEnvironment(provider),
+  ) {
+    const parsedProvider = providerIdSchema.parse(provider);
+    const parsedEnv = providerEnvironmentSchema.parse(environment);
+    if (parsedEnv !== expectedEnvironment(parsedProvider))
+      throw Error("Wrong environment");
     return repository(
-      { user_id, provider: "chowdeck", environment: config.CHOWDECK_ENV },
+      {
+        user_id,
+        provider: parsedProvider,
+        environment: parsedEnv,
+      },
       () => true,
+    );
+  }
+  async function userScopes(user_id: string) {
+    const found = new Map<
+      string,
+      { provider: ProviderId; environment: ProviderEnvironment }
+    >();
+    for (const table of providerTables) {
+      const rows = (
+        await q(
+          "SELECT DISTINCT provider,environment FROM " +
+            table +
+            " WHERE user_id=?",
+          [user_id],
+        )
+      ).rows;
+      for (const row of rows) {
+        const provider = providerIdSchema.parse(row.provider);
+        const env = providerEnvironmentSchema.parse(row.environment);
+        if (env !== expectedEnvironment(provider))
+          throw Error("Wrong environment");
+        found.set(`${provider}:${env}`, { provider, environment: env });
+      }
+    }
+    return [...found.values()].sort((a, b) =>
+      a.provider === b.provider
+        ? a.environment.localeCompare(b.environment)
+        : a.provider.localeCompare(b.provider),
     );
   }
   function inspect(mode: "verify" | "rotate" | "backup") {
@@ -240,21 +407,28 @@ export async function openStorage(
         const users = (await q("SELECT id FROM channel_users")).rows;
         const records: Record<string, Row[]>[] = [];
         for (const user of users) {
-          const repo = scopedRepo(String(user.id));
-          if (mode === "rotate") await repo.rotate();
-          const data: Record<string, Row[]> = {};
-          for (const table of tables) {
-            const rows = await repo.list(table);
-            if (
-              mode === "backup" &&
-              [
-                "channel_users",
-                "orders",
-                "checkout_attempts",
-                "checkout_guards",
-              ].includes(table)
-            )
-              data[table] = rows;
+          const userId = String(user.id);
+          const channelRows = (
+            await q("SELECT * FROM channel_users WHERE id=?", [userId])
+          ).rows;
+          const data: Record<string, Row[]> = {
+            channel_users: channelRows,
+            orders: [],
+            checkout_attempts: [],
+            checkout_guards: [],
+          };
+          const scopes = await userScopes(userId);
+          for (const { provider, environment: env } of scopes) {
+            const repo = scopedRepo(userId, provider, env);
+            if (mode === "rotate") await repo.rotate();
+            for (const table of providerTables) {
+              const rows = await repo.list(table);
+              if (
+                mode === "backup" &&
+                (backupTables as readonly string[]).includes(table)
+              )
+                data[table]!.push(...rows);
+            }
           }
           if (mode === "backup") records.push(data);
         }
@@ -264,32 +438,76 @@ export async function openStorage(
       }),
     );
   }
+  function openArchive(archive: string): {
+    payload: string;
+    legacyEnv?: ProviderEnvironment;
+  } {
+    try {
+      return { payload: ring.open(archive, archiveContext) };
+    } catch (error) {
+      if (!hasMixedEnvironments) throw error;
+      // Preserve restore compatibility for legacy single-environment v1 archives
+      // whose environment is active for at least one configured provider.
+      for (const ctx of legacyArchiveContexts) {
+        try {
+          return { payload: ring.open(archive, [...ctx]), legacyEnv: ctx[1] };
+        } catch {
+          // Try next configured legacy environment context.
+        }
+      }
+      throw error;
+    }
+  }
   async function restore(archive: string) {
-    const records = JSON.parse(ring.open(archive, archiveContext)) as Record<
-      Table,
-      Row[]
-    >[];
+    const { payload, legacyEnv } = openArchive(archive);
+    const records = JSON.parse(payload) as Record<Table, Row[]>[];
     return queue(() =>
       atomic(async () => {
         if ((await q("SELECT id FROM channel_users LIMIT 1")).rows.length)
           throw Error("Restore requires empty database");
+        if (!Array.isArray(records)) throw Error("Invalid archive");
         for (const data of records) {
+          if (
+            !data ||
+            !Array.isArray(data.channel_users) ||
+            data.channel_users.length !== 1
+          )
+            throw Error("Invalid archive");
           const user = data.channel_users[0];
           if (!user || typeof user.id !== "string")
             throw Error("Invalid archive");
-          const repo = scopedRepo(user.id);
-          await repo.insert("channel_users", { ...user, ai_enabled: 0 });
+          const userCols = columns("channel_users");
+          if (Object.keys(user).some((k) => !userCols.includes(k)))
+            throw Error("Invalid archive");
+          const userFields: Row = {};
+          for (const key of userCols) {
+            if (!(key in user)) throw Error("Invalid archive");
+            userFields[key] = key === "ai_enabled" ? 0 : user[key]!;
+          }
+          await q(
+            "INSERT INTO channel_users (" +
+              Object.keys(userFields).join(",") +
+              ") VALUES (" +
+              Object.keys(userFields)
+                .map(() => "?")
+                .join(",") +
+              ")",
+            Object.values(userFields),
+          );
           // Restored credentials, stale buttons and conversational state must never execute.
-          for (const table of [
-            "checkout_attempts",
-            "orders",
-            "checkout_guards",
-          ] as const) {
+          for (const table of backupTables) {
+            if (!Array.isArray(data[table])) throw Error("Invalid archive");
             for (const row of data[table]) {
+              const provider = providerIdSchema.safeParse(row.provider);
+              const rowEnv = providerEnvironmentSchema.safeParse(
+                row.environment,
+              );
               if (
                 row.user_id !== user.id ||
-                row.environment !== config.CHOWDECK_ENV ||
-                row.provider !== "chowdeck"
+                !provider.success ||
+                !rowEnv.success ||
+                rowEnv.data !== expectedEnvironment(provider.data) ||
+                (legacyEnv !== undefined && rowEnv.data !== legacyEnv)
               )
                 throw Error("Archive scope mismatch");
               const fields: Row = {};
@@ -303,7 +521,10 @@ export async function openStorage(
                 fields.tracker_chat_id = null;
                 fields.tracker_message_id = null;
               }
-              await repo.insert(table, fields);
+              await scopedRepo(user.id, provider.data, rowEnv.data).insert(
+                table,
+                fields,
+              );
             }
           }
         }
@@ -311,17 +532,52 @@ export async function openStorage(
       }),
     );
   }
+  async function clearOwnerData(owner: Owner, erase = false) {
+    await transaction(owner, async (r) => {
+      await r.remove("oauth_states");
+      await r.remove("pending_oauth_links");
+      await r.remove("oauth_tokens");
+      await r.remove("conversation_sessions");
+      await r.remove("pending_approvals", { status: "pending" });
+      if (erase) {
+        await r.remove("pending_approvals");
+        await r.remove("orders");
+        const [guard] = await r.list("checkout_guards");
+        for (const a of await r.list("checkout_attempts")) {
+          if (a.id !== guard?.attempt_id)
+            await r.remove("checkout_attempts", { id: String(a.id) });
+        }
+        if (guard) {
+          await r.update("channel_users", {}, { ai_enabled: 0 });
+          await r.update(
+            "checkout_attempts",
+            { id: String(guard.attempt_id) },
+            { resolution: "delete_requested" },
+          );
+        } else {
+          await r.update("channel_users", {}, { ai_enabled: 0 });
+          if (!(await r.hasOtherProviderRows()))
+            await r.remove("channel_users");
+        }
+      }
+    });
+  }
   return {
     transaction,
+    clearOwnerData,
     verifyRecords: () => inspect("verify"),
     rotateKeys: () => inspect("rotate"),
     backup: () => inspect("backup") as Promise<string>,
     restore,
-    maintainOrders: (startup = false, now = Date.now()) =>
+    maintainOrders: (
+      startup = false,
+      now = Date.now(),
+      provider?: ProviderId,
+    ) =>
       queue(() =>
         atomic(async () => {
-          const scope = ["chowdeck", config.CHOWDECK_ENV];
-          const where = " WHERE provider=? AND environment=?";
+          const { sql, args: scope } = scopeFilter(provider);
+          const where = " WHERE " + sql;
           if (startup) {
             await q(
               "UPDATE checkout_attempts SET status='uncertain'" +
@@ -358,45 +614,65 @@ export async function openStorage(
           );
         }),
       ),
-    tracking: () =>
-      queue(
-        async () =>
-          (
-            await q(
-              "SELECT o.user_id,o.id,o.created_at,o.payment_status,o.tracker_chat_id,o.tracker_message_id,t.generation FROM orders o JOIN oauth_tokens t ON t.user_id=o.user_id AND t.provider=o.provider AND t.environment=o.environment WHERE o.provider=? AND o.environment=? AND o.is_terminal=0",
-              ["chowdeck", config.CHOWDECK_ENV],
-            )
-          ).rows,
-      ),
-    stateOwner: (state: string) =>
+    tracking: (provider?: ProviderId) =>
       queue(async () => {
+        const filter = scopeFilter(provider, "o");
+        return (
+          await q(
+            "SELECT o.provider,o.environment,o.user_id,o.id,o.created_at,o.payment_status,o.tracker_chat_id,o.tracker_message_id,t.generation FROM orders o JOIN oauth_tokens t ON t.user_id=o.user_id AND t.provider=o.provider AND t.environment=o.environment WHERE " +
+              filter.sql +
+              " AND o.is_terminal=0",
+            filter.args,
+          )
+        ).rows;
+      }),
+    stateBinding: (state: string) =>
+      queue(async () => {
+        const filter = scopeFilter();
         const row = (
           await q(
-            "SELECT user_id FROM oauth_states WHERE state=? AND provider=? AND environment=?",
-            [state, "chowdeck", config.CHOWDECK_ENV],
+            "SELECT user_id,provider,environment FROM oauth_states WHERE state=? AND " +
+              filter.sql,
+            [state, ...filter.args],
+          )
+        ).rows[0];
+        return row
+          ? {
+              user_id: String(row.user_id),
+              provider: String(row.provider),
+              environment: providerEnvironmentSchema.parse(row.environment),
+            }
+          : undefined;
+      }),
+    stateOwner: (state: string, provider?: ProviderId) =>
+      queue(async () => {
+        const filter = scopeFilter(provider);
+        const row = (
+          await q(
+            "SELECT user_id FROM oauth_states WHERE state=? AND " + filter.sql,
+            [state, ...filter.args],
           )
         ).rows[0];
         return row ? String(row.user_id) : undefined;
       }),
-    sweepAuth: (startup = false) =>
+    sweepAuth: (startup = false, provider?: ProviderId) =>
       queue(() =>
         atomic(async () => {
-          const scope = ["chowdeck", config.CHOWDECK_ENV];
+          const { sql, args: scope } = scopeFilter(provider);
+          const where = " WHERE " + sql;
           for (const table of ["oauth_states", "pending_oauth_links"]) {
-            await q(
-              "DELETE FROM " +
-                table +
-                " WHERE provider=? AND environment=? AND expires_at<=?",
-              [...scope, Date.now()],
-            );
+            await q("DELETE FROM " + table + where + " AND expires_at<=?", [
+              ...scope,
+              Date.now(),
+            ]);
           }
           if (startup) {
             await q(
-              "DELETE FROM pending_oauth_links WHERE provider=? AND environment=? AND status='draft'",
+              "DELETE FROM pending_oauth_links" + where + " AND status='draft'",
               scope,
             );
             await q(
-              "DELETE FROM oauth_tokens WHERE provider=? AND environment=? AND refresh_in_progress=1",
+              "DELETE FROM oauth_tokens" + where + " AND refresh_in_progress=1",
               scope,
             );
           }

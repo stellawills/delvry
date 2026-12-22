@@ -4,6 +4,12 @@ import type { openStorage } from "../storage/factory.js";
 import type { Config } from "../storage/types.js";
 import type { Discovery } from "./discovery.js";
 import { client, HttpFailure } from "../mcp/client.js";
+import type {
+  ProviderOAuthConfig,
+  ProviderOAuthSpec,
+} from "../providers/types.js";
+import { chowdeckOAuthSpec } from "../providers/chowdeck.js";
+
 type Storage = Awaited<ReturnType<typeof openStorage>>;
 export class LoginRequired extends Error {}
 const random = () => randomBytes(32).toString("base64url");
@@ -14,13 +20,23 @@ const tokens = z.object({
   scope: z.string().optional(),
   token_type: z.string().regex(/^bearer$/i),
 });
-export function oauth(db: Storage, cfg: Config, d: Discovery, request = fetch) {
+
+export function oauth<TConfig extends ProviderOAuthConfig = Config>(
+  db: Storage,
+  cfg: TConfig,
+  d: Discovery,
+  request = fetch,
+  spec: ProviderOAuthSpec<TConfig> = chowdeckOAuthSpec as unknown as ProviderOAuthSpec<TConfig>,
+) {
+  const environment = spec.environment(cfg);
+  if (d.provider !== spec.id || d.environment !== environment)
+    throw Error("Discovery scope mismatch");
   const locks = new Map<string, Promise<void>>();
   const clients = new Map<string, ReturnType<typeof client>>();
   const params = { client_id: d.cimd.client_id, resource: d.resource };
   function checkGrant(scope: string) {
     if (
-      cfg.CHOWDECK_ENV === "production" &&
+      spec.strictGrantCheck(cfg) &&
       scope.split(" ").some((s) => !d.scope.split(" ").includes(s))
     )
       throw Error("Unexpected live grant");
@@ -28,8 +44,8 @@ export function oauth(db: Storage, cfg: Config, d: Discovery, request = fetch) {
   function user(id: string) {
     const owner = {
       user_id: "tg-" + id,
-      provider: "chowdeck",
-      environment: cfg.CHOWDECK_ENV,
+      provider: spec.id,
+      environment,
     } as const;
     function run<T>(
       job: (
@@ -121,7 +137,7 @@ export function oauth(db: Storage, cfg: Config, d: Discovery, request = fetch) {
       ["state", "code", "iss", "error"].some((k) => query.getAll(k).length > 1)
     )
       throw Error("Invalid callback");
-    const key = await db.stateOwner(state);
+    const key = await db.stateOwner(state, spec.id);
     if (!key?.startsWith("tg-")) throw Error("Invalid state");
     const id = key.slice(3),
       { run, locked } = user(id);
@@ -221,33 +237,17 @@ export function oauth(db: Storage, cfg: Config, d: Discovery, request = fetch) {
     });
   }
   async function logout(id: string, erase = false) {
-    const { run, locked } = user(id);
+    const { locked } = user(id);
     return locked(async () => {
       clients.delete(id);
-      await run(async (r) => {
-        await r.remove("oauth_states");
-        await r.remove("pending_oauth_links");
-        await r.remove("oauth_tokens");
-        await r.remove("conversation_sessions");
-        await r.remove("pending_approvals", { status: "pending" });
-        if (erase) {
-          await r.remove("pending_approvals");
-          await r.remove("orders");
-          const [guard] = await r.list("checkout_guards");
-          for (const a of await r.list("checkout_attempts")) {
-            if (a.id !== guard?.attempt_id)
-              await r.remove("checkout_attempts", { id: String(a.id) });
-          }
-          if (guard) {
-            await r.update("channel_users", {}, { ai_enabled: 0 });
-            await r.update(
-              "checkout_attempts",
-              { id: String(guard.attempt_id) },
-              { resolution: "delete_requested" },
-            );
-          } else await r.remove("channel_users");
-        }
-      });
+      await db.clearOwnerData(
+        {
+          user_id: "tg-" + id,
+          provider: spec.id,
+          environment,
+        },
+        erase,
+      );
     });
   }
   async function connection<T>(
@@ -302,8 +302,7 @@ export function oauth(db: Storage, cfg: Config, d: Discovery, request = fetch) {
           d.resource,
           String(row.access_token_enc),
           request,
-          cfg.CHOWDECK_LIVE_CART === "true" &&
-            String(row.scopes).split(" ").includes("cart:write"),
+          spec.mcpPolicy(cfg, String(row.scopes)),
         );
       clients.set(id, mcp);
       try {
@@ -319,17 +318,27 @@ export function oauth(db: Storage, cfg: Config, d: Discovery, request = fetch) {
   async function probe(id: string) {
     return connection(id, async (mcp, scopes) => {
       const tools = await mcp.list();
-      await mcp.addresses(scopes);
+      await mcp.probeTool(spec.probeTool, spec.probeScope, scopes);
       return {
+        provider: spec.id,
+        environment,
         protocol: mcp.protocol(),
         count: tools.length,
         paymentSchemas: tools
-          .filter((t) =>
-            ["get_payment_options", "confirm_checkout"].includes(t.name),
-          )
+          .filter((t) => spec.paymentToolNames.includes(t.name))
           .map((t) => t.name),
       };
     });
   }
-  return { login, callback, confirm, logout, probe, connection };
+  return {
+    provider: spec.id,
+    displayName: spec.displayName,
+    environment,
+    login,
+    callback,
+    confirm,
+    logout,
+    probe,
+    connection,
+  };
 }

@@ -2,24 +2,38 @@ import type { Storage, ordering } from "./ordering.js";
 import { HttpFailure } from "../mcp/client.js";
 import { LoginRequired } from "../auth/oauth.js";
 import { OrderAccountMismatch } from "./ordering.js";
+import type { ProviderEnvironment, ProviderId } from "../providers/types.js";
+
+type Orders = ReturnType<typeof ordering>;
+
 export function tracker(
   db: Storage,
-  orders: ReturnType<typeof ordering>,
+  orders: Orders | ReadonlyMap<ProviderId, Orders>,
   now = Date.now,
   publish?: (
     user: string,
     key: string,
     message: number,
-    state: Awaited<
-      ReturnType<ReturnType<ReturnType<typeof ordering>>["track"]>
-    >,
+    state: Awaited<ReturnType<ReturnType<Orders>["track"]>>,
+    provider?: ProviderId,
+    environment?: ProviderEnvironment,
   ) => Promise<void>,
-  notify?: (user: string, reason: "revoked" | "mismatch") => Promise<void>,
+  notify?: (
+    user: string,
+    reason: "revoked" | "mismatch",
+    provider?: ProviderId,
+  ) => Promise<void>,
 ) {
   const notified = new Set<string>();
   const paused = new Set<string>();
   const schedule = new Map<string, { due: number; failures: number }>();
   let busy = false;
+  const resolveOrders = (provider: ProviderId): Orders | undefined => {
+    if ("provider" in orders) {
+      return orders.provider.id === provider ? orders : undefined;
+    }
+    return orders.get(provider);
+  };
   return async function tick() {
     if (busy) return;
     busy = true;
@@ -28,10 +42,19 @@ export function tracker(
       const active = new Set<string>();
       const sessions = new Set<string>();
       for (const row of rows) {
+        const provider = String(row.provider ?? "chowdeck");
+        const service = resolveOrders(provider);
+        if (!service || !service.provider.capabilities.tracking) continue;
+        const rowEnv =
+          row.environment === "production" || row.environment === "sandbox"
+            ? row.environment
+            : service.environment;
+        if (service.environment !== rowEnv) continue;
         const key = String(row.id),
           user = String(row.user_id).slice(3);
         if (now() - Number(row.created_at) >= 86400000) continue;
-        const session = user + ":" + row.generation;
+        const session =
+          provider + ":" + rowEnv + ":" + user + ":" + row.generation;
         const entry = session + ":" + key;
         sessions.add(session);
         active.add(entry);
@@ -39,7 +62,7 @@ export function tracker(
         const current = schedule.get(entry);
         if (current && current.due > now()) continue;
         try {
-          const state = await orders({
+          const state = await service({
             sender: user,
             chat: user,
             private: true,
@@ -49,7 +72,14 @@ export function tracker(
             row.tracker_message_id &&
             row.tracker_chat_id === user
           ) {
-            await publish(user, key, Number(row.tracker_message_id), state);
+            await publish(
+              user,
+              key,
+              Number(row.tracker_message_id),
+              state,
+              provider,
+              rowEnv,
+            );
           }
           schedule.set(entry, {
             due: now() + (state.payment_status === "pending" ? 15000 : 60000),
@@ -66,9 +96,11 @@ export function tracker(
             else paused.add(session);
             if (!notified.has(session)) {
               notified.add(session);
-              await notify?.(user, mismatch ? "mismatch" : "revoked").catch(
-                () => {},
-              );
+              await notify?.(
+                user,
+                mismatch ? "mismatch" : "revoked",
+                provider,
+              ).catch(() => {});
             }
             continue;
           }

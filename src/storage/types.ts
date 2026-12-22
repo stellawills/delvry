@@ -1,4 +1,5 @@
 import type { loadConfig } from "../config/env.js";
+import type { ProviderEnvironment, ProviderId } from "../providers/types.js";
 export type Config = ReturnType<typeof loadConfig>;
 export type Row = Record<string, string | number | null>;
 export type Query = (
@@ -13,6 +14,6 @@ export interface Driver {
 }
 export type Owner = {
   user_id: string;
-  provider: "chowdeck";
-  environment: Config["CHOWDECK_ENV"];
+  provider: ProviderId;
+  environment: ProviderEnvironment;
 };

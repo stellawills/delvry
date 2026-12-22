@@ -3,14 +3,22 @@ import { z } from "zod";
 import { GrammyError, type Bot, type InlineKeyboard } from "grammy";
 import type { Storage, ordering } from "../../core/ordering.js";
 import type { Config } from "../../storage/types.js";
-import type { Args } from "../../providers/chowdeck.js";
+import {
+  FAIL_SAFE_LIVE_POLICY,
+  entityIdSchema,
+  type Args,
+  type EntityId,
+  type ProviderCapabilities,
+  type ProviderLivePolicy,
+} from "../../providers/types.js";
+import { chowdeckLivePolicy } from "../../providers/chowdeck.js";
 import { money } from "../../core/currency.js";
 import { assistant } from "../../core/ai/agent.js";
 
 type Orders = ReturnType<typeof ordering>;
 type Api = ReturnType<Orders>;
-async function selectedAddress(api: Api, id?: number) {
-  if (!id) return;
+async function selectedAddress(api: Api, id?: EntityId) {
+  if (id === undefined) return;
   const list = await api.read("get_saved_addresses", {}).catch(() => null);
   return Array.isArray(list)
     ? list.find((entry) => entry?.id === id)
@@ -19,7 +27,7 @@ async function selectedAddress(api: Api, id?: number) {
 type Card = Parameters<Parameters<Api["address"]>[1]>[0];
 type Model = { kind: string; data: unknown };
 type Output = { text: string; reply_markup?: InlineKeyboard };
-const identifier = z.number().int().positive();
+const identifier = entityIdSchema;
 const item = z.object({
   item_id: identifier,
   type: z.literal("menu").default("menu"),
@@ -47,9 +55,9 @@ const cart = z.object({
 });
 type Item = z.input<typeof item>;
 export type Action =
-  | { type: "selectAddress" | "vendor" | "category"; id: number }
+  | { type: "selectAddress" | "vendor" | "category"; id: EntityId }
   | { type: "page"; page: number }
-  | { type: "menuPage"; page: number; category?: number }
+  | { type: "menuPage"; page: number; category?: EntityId }
   | { type: "resolve"; place_id: string }
   | { type: "address"; fields: Args }
   | { type: "add"; item: Item }
@@ -64,7 +72,7 @@ export type Action =
   | {
       type: "payment";
       method: "wallet" | "card";
-      card?: number;
+      card?: EntityId;
       split?: boolean;
     }
   | { type: "approve" | "cancel" | "erase" | "checkedNoOrder" }
@@ -89,9 +97,15 @@ const commands = [
   "ai",
 ] as const;
 type Command = (typeof commands)[number];
+export type RenderContext = {
+  readonly providerName?: string;
+  readonly capabilities?: ProviderCapabilities;
+  readonly supportedCurrencies?: ReadonlySet<string>;
+};
 export type Renderer = (
   model: Model,
   bind: (action: Action) => string,
+  context?: RenderContext,
 ) => Output;
 type Binding = {
   resumeSearch?: string;
@@ -104,8 +118,8 @@ type Binding = {
   cart?: unknown;
 };
 type State = {
-  address?: number;
-  vendor?: number;
+  address?: EntityId;
+  vendor?: EntityId;
   query?: string;
   codes?: string[];
   tip?: number;
@@ -124,7 +138,21 @@ export function registerOrdering(
   render: Renderer,
   request = fetch,
 ) {
-  const ai = assistant(cfg, request);
+  const provider = orders.provider;
+  const environment = orders.environment;
+  const livePolicy: ProviderLivePolicy =
+    provider.livePolicy ??
+    (provider.id === "chowdeck"
+      ? chowdeckLivePolicy(cfg)
+      : FAIL_SAFE_LIVE_POLICY);
+  const renderContext: RenderContext = {
+    providerName: provider.displayName,
+    capabilities: provider.capabilities,
+    supportedCurrencies: provider.supportedCurrencies,
+  };
+  const ai = assistant(cfg, request, Date.now, {
+    allowedCurrencies: provider.supportedCurrencies,
+  });
   const destination = JSON.stringify(ai.destination);
   const disclosures = new Map<
     string,
@@ -135,13 +163,13 @@ export function registerOrdering(
     string,
     { generation: string; current?: NavEntry; stack: NavEntry[] }
   >();
-  const vendorNames = new Map<string, Map<number, string>>();
+  const vendorNames = new Map<string, Map<EntityId, string>>();
   const menuCache = new Map<
     string,
     {
       generation: string;
-      vendor: number;
-      category?: number;
+      vendor: EntityId;
+      category?: EntityId;
       data: unknown;
       expires: number;
     }
@@ -178,8 +206,8 @@ export function registerOrdering(
     const api = orders({ sender: user, chat: user, private: true });
     const owner = {
       user_id: "tg-" + user,
-      provider: "chowdeck",
-      environment: cfg.CHOWDECK_ENV,
+      provider: provider.id,
+      environment,
     } as const;
     type Repo = Parameters<Parameters<Storage["transaction"]>[1]>[0];
     const tx = <T>(fn: (r: Repo) => Promise<T>) => db.transaction(owner, fn);
@@ -187,14 +215,17 @@ export function registerOrdering(
       return tx(async (r) => {
         const [auth] = await r.list("oauth_tokens");
         const [session] = await r.list("conversation_sessions");
+        const resolvedGeneration = String(
+          auth?.generation ?? provider.staticSessionGeneration ?? "",
+        );
         const enabled =
-          !!auth &&
+          !!resolvedGeneration &&
           !!destination &&
           session?.ai_history_enc === destination &&
           Number((await r.list("channel_users"))[0]?.ai_enabled) === 1;
         return {
           enabled,
-          generation: String(auth?.generation ?? ""),
+          generation: resolvedGeneration,
           s: JSON.parse(String(session?.menu_state_enc ?? "{}")) as State,
         };
       });
@@ -226,19 +257,21 @@ export function registerOrdering(
           case "menu": {
             const m =
               data && typeof data === "object"
-                ? (data as { page?: number; category?: number })
+                ? (data as { page?: number; category?: EntityId })
                 : undefined;
             const page =
               typeof m?.page === "number" && Number.isSafeInteger(m.page)
                 ? m.page
                 : 0;
-            return s.vendor
+            return s.vendor !== undefined
               ? {
                   kind,
                   action: {
                     type: "menuPage",
                     page,
-                    ...(m?.category ? { category: m.category } : {}),
+                    ...(m?.category !== undefined
+                      ? { category: m.category }
+                      : {}),
                   },
                 }
               : undefined;
@@ -304,17 +337,21 @@ export function registerOrdering(
         editMessageId?: number,
       ) {
         const actions = new Map<string, Action>();
-        const output = render({ kind, data }, (a) => {
-          if (
-            (a.type === "erase" && kind !== "delete") ||
-            ((a.type === "approve" || a.type === "cancel") && !card) ||
-            (a.type === "checkedNoOrder" && kind !== "recovery")
-          )
-            throw Error("Unexpected action");
-          const key = "ord:" + token();
-          actions.set(key, structuredClone(a));
-          return key;
-        });
+        const output = render(
+          { kind, data },
+          (a) => {
+            if (
+              (a.type === "erase" && kind !== "delete") ||
+              ((a.type === "approve" || a.type === "cancel") && !card) ||
+              (a.type === "checkedNoOrder" && kind !== "recovery")
+            )
+              throw Error("Unexpected action");
+            const key = "ord:" + token();
+            actions.set(key, structuredClone(a));
+            return key;
+          },
+          renderContext,
+        );
         const targetEdit =
           editMessageId ?? (!card && source ? source.message : undefined);
         let messageId: number;
@@ -390,7 +427,7 @@ export function registerOrdering(
         if (raw === null) return null;
         const c = cart.parse(raw);
         valid(c.vendor_id === vendor() && c.address_id === address());
-        money(c.total, c.currency);
+        money(c.total, c.currency, provider.supportedCurrencies);
         return raw;
       };
       const getCart = async () => {
@@ -423,23 +460,19 @@ export function registerOrdering(
             page >= 0 &&
             (page === 0 || page * 5 < hits.length),
         );
-        const names = vendorNames.get(user) ?? new Map<number, string>();
+        const names = vendorNames.get(user) ?? new Map<EntityId, string>();
         for (const raw of hits) {
           if (!raw || typeof raw !== "object") continue;
           const r = raw as Record<string, unknown>;
-          const id =
-            typeof r.id === "number"
-              ? r.id
-              : typeof r.vendor_id === "number"
-                ? r.vendor_id
-                : undefined;
+          const parsedId = entityIdSchema.safeParse(r.id ?? r.vendor_id);
+          const id = parsedId.success ? parsedId.data : undefined;
           const name =
             typeof r.name === "string"
               ? r.name.trim()
               : typeof r.vendor_name === "string"
                 ? r.vendor_name.trim()
                 : "";
-          if (id && name) names.set(id, name);
+          if (id !== undefined && name) names.set(id, name);
         }
         vendorNames.set(user, names);
         s.query = query;
@@ -450,7 +483,11 @@ export function registerOrdering(
           results: hits.slice(page * 5, page * 5 + 5),
         });
       }
-      async function showMenu(page = 0, category?: number, forceFresh = false) {
+      async function showMenu(
+        page = 0,
+        category?: EntityId,
+        forceFresh = false,
+      ) {
         valid(Number.isSafeInteger(page) && page >= 0);
         const vId = vendor();
         const catId =
@@ -492,7 +529,7 @@ export function registerOrdering(
           return show("recovery", unresolved, undefined, unresolved.attempt);
         const c = await getCart();
         const amount = c.total + (s.tip ?? 0);
-        money(amount, c.currency);
+        money(amount, c.currency, provider.supportedCurrencies);
         return show("payments", {
           cart: c,
           tip: s.tip,
@@ -584,7 +621,13 @@ export function registerOrdering(
           await save();
         }
         if (!plan.item) return show("menu", plan.menu);
-        return dispatch({ type: "add", item: plan.item });
+        const addAction: Action = { type: "add", item: plan.item };
+        const blocked = await liveNotice(user, addAction);
+        if (blocked) {
+          await bot.api.sendMessage(user, blocked, { protect_content: true });
+          return show("menu", plan.menu);
+        }
+        return dispatch(addAction);
       }
       if (action.type === "command") {
         const arg = input ?? action.input ?? "";
@@ -630,7 +673,8 @@ export function registerOrdering(
                 vendor_id: vendor(),
               }),
               balances:
-                cfg.CHOWDECK_ENV === "production"
+                environment === "production" &&
+                !livePolicy.allowVoucherRedemption
                   ? []
                   : await api.read("get_voucher_balances", { currency }),
             });
@@ -660,6 +704,14 @@ export function registerOrdering(
             if (arg === "off" || optIn) {
               disclosures.delete(user);
               await tx(async (r) => {
+                if (!(await r.list("channel_users")).length) {
+                  await r.insert("channel_users", {
+                    channel: "telegram",
+                    external_user_id: user,
+                    ai_enabled: 0,
+                    created_at: Date.now(),
+                  });
+                }
                 await r.update(
                   "channel_users",
                   {},
@@ -938,10 +990,14 @@ export function registerOrdering(
           const menu = await api.read("get_restaurant_menu", {
             vendor_id: c.vendor_id,
           });
-          const ids = new Set<number>();
+          const ids = new Set<EntityId>();
           function collect(value: unknown) {
             if (!value || typeof value !== "object") return;
-            if ("item_id" in value && typeof value.item_id === "number")
+            if (
+              "item_id" in value &&
+              (typeof value.item_id === "number" ||
+                typeof value.item_id === "string")
+            )
               ids.add(value.item_id);
             for (const child of Object.values(value)) collect(child);
           }
@@ -961,46 +1017,143 @@ export function registerOrdering(
         }
         case "erase":
           await logout(user, true);
+          await db.clearOwnerData(owner, true);
           reset(user, true);
           return show("deleted", {});
       }
     }
     return dispatch;
   }
-  async function liveNotice(user: string, action: Action) {
-    if (cfg.CHOWDECK_ENV !== "production") return;
+  function capabilityNotice(
+    action: Action,
+    cardKind?: Card["kind"],
+  ): string | undefined {
+    const caps = provider.capabilities;
+    if (action.type === "approve") {
+      if (cardKind === "address" && !caps.addressWrite)
+        return `${provider.displayName} does not support saving addresses in chat yet.`;
+      if (cardKind === "checkout" && !caps.checkout)
+        return `${provider.displayName} does not support in-chat checkout yet.`;
+      if (!cardKind && !caps.checkout && !caps.addressWrite)
+        return `${provider.displayName} does not support write approvals in chat yet.`;
+    }
     if (
-      action.type === "payment" ||
-      action.type === "approve" ||
-      action.type === "claim" ||
-      action.type === "apply" ||
-      (action.type === "command" && action.name === "checkout") ||
-      (action.type === "prompt" && action.field === "tip")
+      !caps.cart &&
+      (action.type === "add" ||
+        action.type === "quantity" ||
+        (action.type === "prompt" &&
+          ["deliveryNote", "vendorNote"].includes(action.field)) ||
+        (action.type === "command" && action.name === "cart"))
+    )
+      return `${provider.displayName} does not support in-chat carts yet.`;
+    if (
+      !caps.vouchers &&
+      (action.type === "claim" ||
+        action.type === "apply" ||
+        (action.type === "command" && action.name === "vouchers"))
+    )
+      return `${provider.displayName} does not support vouchers in chat yet.`;
+    if (
+      !caps.checkout &&
+      (action.type === "payment" ||
+        (action.type === "prompt" && action.field === "tip") ||
+        (action.type === "command" && action.name === "checkout"))
+    )
+      return `${provider.displayName} does not support in-chat checkout yet.`;
+    if (
+      !caps.tracking &&
+      (action.type === "track" ||
+        (action.type === "command" && action.name === "track"))
+    )
+      return `${provider.displayName} does not support order tracking in chat yet.`;
+    if (
+      !caps.reorder &&
+      (action.type === "reorder" ||
+        (action.type === "command" && action.name === "reorder"))
+    )
+      return `${provider.displayName} does not support 1-tap reorder yet.`;
+    if (
+      !caps.addressWrite &&
+      (action.type === "resolve" ||
+        action.type === "address" ||
+        (action.type === "prompt" && action.field === "address") ||
+        (action.type === "command" &&
+          action.name === "address" &&
+          Boolean(action.input?.trim())))
+    )
+      return `${provider.displayName} does not support saving addresses in chat yet.`;
+    return undefined;
+  }
+  async function hasRequiredScope(user: string, scope: string) {
+    return db.transaction(
+      {
+        user_id: "tg-" + user,
+        provider: provider.id,
+        environment,
+      },
+      async (r) => {
+        const [token] = await r.list("oauth_tokens");
+        return String(token?.scopes ?? "")
+          .split(" ")
+          .includes(scope);
+      },
+    );
+  }
+  async function liveNotice(
+    user: string,
+    action: Action,
+    cardKind?: Card["kind"],
+  ) {
+    const unsupported = capabilityNotice(action, cardKind);
+    if (unsupported) return unsupported;
+    if (environment !== "production") return;
+    if (
+      action.type === "approve" &&
+      (cardKind === "address"
+        ? !livePolicy.allowAddressWrites
+        : cardKind === "checkout"
+          ? !livePolicy.allowCheckout
+          : !livePolicy.allowCheckout || !livePolicy.allowAddressWrites)
     )
       return "Checkout, payments and voucher redemption are disabled in live testing.";
     if (
+      (!livePolicy.allowCheckout &&
+        (action.type === "payment" ||
+          (action.type === "command" && action.name === "checkout") ||
+          (action.type === "prompt" && action.field === "tip"))) ||
+      (!livePolicy.allowVoucherRedemption &&
+        (action.type === "claim" || action.type === "apply"))
+    )
+      return "Checkout, payments and voucher redemption are disabled in live testing.";
+    if (
+      !livePolicy.allowAddressWrites &&
+      (action.type === "resolve" ||
+        action.type === "address" ||
+        (action.type === "prompt" && action.field === "address") ||
+        (action.type === "command" &&
+          action.name === "address" &&
+          Boolean(action.input?.trim())))
+    )
+      return "Live testing is read-only. Saving addresses is disabled.";
+    const isVoucherBrowse =
+      action.type === "command" && action.name === "vouchers";
+    const isCartAction =
       action.type === "add" ||
       action.type === "quantity" ||
       action.type === "reorder" ||
       (action.type === "prompt" &&
         ["deliveryNote", "vendorNote"].includes(action.field)) ||
-      (action.type === "command" &&
-        ["cart", "vouchers", "reorder"].includes(action.name))
-    ) {
-      if (cfg.CHOWDECK_LIVE_CART !== "true")
+      (action.type === "command" && ["cart", "reorder"].includes(action.name));
+    if (isCartAction || isVoucherBrowse) {
+      const allowed = isVoucherBrowse
+        ? livePolicy.allowVoucherDiscovery
+        : livePolicy.allowCartWrites;
+      if (!allowed)
         return "Live testing is read-only. Cart changes are disabled.";
-      const granted = await db.transaction(
-        {
-          user_id: "tg-" + user,
-          provider: "chowdeck",
-          environment: cfg.CHOWDECK_ENV,
-        },
-        async (r) => {
-          const [token] = await r.list("oauth_tokens");
-          return String(token?.scopes).split(" ").includes("cart:write");
-        },
-      );
-      if (!granted)
+      if (
+        livePolicy.cartWriteScope &&
+        !(await hasRequiredScope(user, livePolicy.cartWriteScope))
+      )
         return "Send /login and approve cart access before using the cart.";
     }
   }
@@ -1008,13 +1161,17 @@ export function registerOrdering(
     bot.command(name, async (ctx) => {
       const user = String(ctx.chat.id);
       sweep();
-      const cartNotice = await liveNotice(user, { type: "command", name });
+      const input = ctx.match.trim();
+      const cartNotice = await liveNotice(user, {
+        type: "command",
+        name,
+        ...(input ? { input } : {}),
+      });
       if (cartNotice) {
         await ctx.reply(cartNotice);
         return;
       }
       reset(user);
-      const input = ctx.match.trim();
       await flow(user)({ type: "command", name }, undefined, input);
       if (name === "search" && input && ctx.message)
         await removeSearchMessage(user, ctx.message.message_id);
@@ -1031,7 +1188,7 @@ export function registerOrdering(
       await ctx.answerCallbackQuery();
       return;
     }
-    const cartNotice = await liveNotice(user, action);
+    const cartNotice = await liveNotice(user, action, binding.card?.kind);
     if (cartNotice) {
       await ctx.answerCallbackQuery({ text: cartNotice, show_alert: true });
       return;
@@ -1074,7 +1231,6 @@ export function registerOrdering(
       await removeSearchMessage(user, ctx.message.message_id);
       return;
     }
-    reset(user);
     const action: Action =
       prompt.field === "answer"
         ? { type: "claim", code: prompt.code!, question: "required" }
@@ -1082,6 +1238,13 @@ export function registerOrdering(
             type: "prompt",
             field: prompt.field as Extract<Action, { type: "prompt" }>["field"],
           };
+    const promptNotice = await liveNotice(user, action);
+    if (promptNotice) {
+      reset(user);
+      await ctx.reply(promptNotice);
+      return;
+    }
+    reset(user);
     await flow(user)(action, prompt.binding, ctx.message.text.trim());
   });
   async function home(user: string, editMessageId?: number) {
@@ -1090,22 +1253,25 @@ export function registerOrdering(
     const api = orders({ sender: user, chat: user, private: true });
     const owner = {
       user_id: "tg-" + user,
-      provider: "chowdeck",
-      environment: cfg.CHOWDECK_ENV,
+      provider: provider.id,
+      environment,
     } as const;
     const { generation, s, enabled } = await db.transaction(
       owner,
       async (r) => {
         const [auth] = await r.list("oauth_tokens");
         const [session] = await r.list("conversation_sessions");
+        const resolvedGeneration = String(
+          auth?.generation ?? provider.staticSessionGeneration ?? "",
+        );
         const isEnabled =
-          !!auth &&
+          !!resolvedGeneration &&
           !!destination &&
           session?.ai_history_enc === destination &&
           Number((await r.list("channel_users"))[0]?.ai_enabled) === 1;
         return {
           enabled: isEnabled,
-          generation: String(auth?.generation ?? ""),
+          generation: resolvedGeneration,
           s: JSON.parse(String(session?.menu_state_enc ?? "{}")) as State,
         };
       },
@@ -1138,6 +1304,7 @@ export function registerOrdering(
         actions.set(key, structuredClone(a));
         return key;
       },
+      renderContext,
     );
     let messageId: number;
     if (editMessageId !== undefined) {

@@ -3,15 +3,24 @@ import { createHash } from "node:crypto";
 import type { tracker } from "../../core/tracker.js";
 import type { Storage } from "../../core/ordering.js";
 import type { Config } from "../../storage/types.js";
+import type { ProviderEnvironment } from "../../providers/types.js";
 import type { Renderer } from "./commands.js";
 export function updates(
   bot: Bot,
   db: Storage,
   cfg: Config,
   render: Renderer,
+  environment: ProviderEnvironment = cfg.CHOWDECK_ENV,
 ): NonNullable<Parameters<typeof tracker>[3]> {
   const hashes = new Map<string, string>();
-  return async (user, key, message, state) => {
+  return async (
+    user,
+    key,
+    message,
+    state,
+    provider = "chowdeck",
+    rowEnv = environment,
+  ) => {
     if (
       cfg.TELEGRAM_ALLOWED_USER_IDS &&
       !cfg.TELEGRAM_ALLOWED_USER_IDS.includes(user)
@@ -19,8 +28,8 @@ export function updates(
       return;
     const owner = {
       user_id: "tg-" + user,
-      provider: "chowdeck",
-      environment: cfg.CHOWDECK_ENV,
+      provider,
+      environment: rowEnv,
     } as const;
     const { text } = render({ kind: "tracking", data: state }, () => {
       throw Error("Passive tracker");

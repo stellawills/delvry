@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { Config } from "../../storage/types.js";
 import type { ordering } from "../ordering.js";
+import { DEFAULT_CURRENCIES, isSupportedCurrency } from "../currency.js";
+import { entityIdSchema, type EntityId } from "../../providers/types.js";
 import { model, type Choice, type Selection } from "./providers.js";
 
 type Read = ReturnType<ReturnType<typeof ordering>>["read"];
@@ -12,12 +14,12 @@ const label = z
   .max(80)
   .regex(/^[\p{L}\p{M} &'’(),.-]+$/u);
 const option = z.object({
-  id: z.number().int().positive().optional(),
-  vendor_id: z.number().int().positive().optional(),
-  item_id: z.number().int().positive().optional(),
+  id: entityIdSchema.optional(),
+  vendor_id: entityIdSchema.optional(),
+  item_id: entityIdSchema.optional(),
   name: label,
   price: z.number().int().nonnegative().optional(),
-  currency: z.enum(["NGN", "GHS", "XAF", "XOF"]).optional(),
+  currency: z.string().min(3).max(3).optional(),
 });
 const unsafe =
   /\b(?:pin|password|passcode|secret|otp|key|token|authorization|bearer|security|answer|voucher|card|account|bank|wallet|cvv|address|street|road|avenue|lane|close|drive|estate|house|suite|flat|apartment|deliver|delivery|phone|ignore|instruction[s]?|system|checkout|confirm|tool|prompt)\b/i;
@@ -26,9 +28,13 @@ const words = (v: string) =>
     .toLowerCase()
     .split(/[^\p{L}]+/u)
     .filter((w) => w.length > 1);
-function catalog(raw: unknown, items: boolean) {
+function catalog(
+  raw: unknown,
+  items: boolean,
+  allowedCurrencies: ReadonlySet<string>,
+) {
   const choices: Choice[] = [],
-    ids = new Map<string, number>();
+    ids = new Map<string, EntityId>();
   function visit(value: unknown, depth: number) {
     if (depth > 4 || choices.length >= 20) return;
     if (Array.isArray(value)) {
@@ -38,13 +44,16 @@ function catalog(raw: unknown, items: boolean) {
     if (!value || typeof value !== "object") return;
     const row = option.safeParse(value).data;
     const id = items ? row?.item_id : (row?.vendor_id ?? row?.id);
-    if (id && row && !unsafe.test(row.name)) {
+    if (id !== undefined && row && !unsafe.test(row.name)) {
       const ref = randomBytes(12).toString("base64url");
       ids.set(ref, id);
       choices.push({
         ref,
         name: row.name,
-        ...(items && row.currency && row.price !== undefined
+        ...(items &&
+        row.currency &&
+        isSupportedCurrency(row.currency, allowedCurrencies) &&
+        row.price !== undefined
           ? { price: row.price, currency: row.currency }
           : {}),
       });
@@ -57,8 +66,14 @@ function catalog(raw: unknown, items: boolean) {
   visit(raw, 0);
   return { choices, ids };
 }
-export function assistant(cfg: Config, request = fetch, clock = Date.now) {
+export function assistant(
+  cfg: Config,
+  request = fetch,
+  clock = Date.now,
+  options: { allowedCurrencies?: ReadonlySet<string> } = {},
+) {
   const llm = model(cfg, request);
+  const allowedCurrencies = options.allowedCurrencies ?? DEFAULT_CURRENCIES;
   const budgets = new Map<
     string,
     { until: number; requests: number; tokens: number }
@@ -70,12 +85,12 @@ export function assistant(cfg: Config, request = fetch, clock = Date.now) {
   async function plan(
     user: string,
     text: string,
-    address: number | undefined,
+    address: EntityId | undefined,
     read: Read,
   ) {
     if (
       !llm ||
-      !address ||
+      address === undefined ||
       text.length > 160 ||
       unsafe.test(text) ||
       !/^[\p{L} 0-9&’',.!?-]+$/u.test(text) ||
@@ -111,7 +126,11 @@ export function assistant(cfg: Config, request = fetch, clock = Date.now) {
       budget.tokens += charge;
     }
     async function choose(tool: Selection["tool"], raw: unknown) {
-      const { choices, ids } = catalog(raw, tool === "select_item");
+      const { choices, ids } = catalog(
+        raw,
+        tool === "select_item",
+        allowedCurrencies,
+      );
       if (!choices.length) throw Error("No options");
       // Only send terms that already occur in public catalog labels, never chat text.
       const labels = new Set(choices.flatMap((c) => words(c.name)));
@@ -120,7 +139,7 @@ export function assistant(cfg: Config, request = fetch, clock = Date.now) {
         throw Error("No matching food");
       const selected = await llm!.select({ tool, choices, keywords }, reserve);
       const id = ids.get(selected);
-      if (!id) throw Error("Unknown reference");
+      if (id === undefined) throw Error("Unknown reference");
       if (
         tool === "select_item" &&
         !words(choices.find((c) => c.ref === selected)!.name).some((w) =>

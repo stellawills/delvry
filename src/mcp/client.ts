@@ -8,6 +8,13 @@ import {
 import { createParser } from "eventsource-parser";
 import { randomUUID } from "node:crypto";
 import { setTimeout as pause } from "node:timers/promises";
+
+export type McpPolicy = {
+  readonly allowedTools?: ReadonlySet<string>;
+  readonly retryableReadTools?: ReadonlySet<string>;
+  readonly allowStatefulSession?: boolean;
+};
+
 export class HttpFailure extends Error {
   constructor(
     readonly status: number,
@@ -16,6 +23,7 @@ export class HttpFailure extends Error {
     super("MCP HTTP failure");
   }
 }
+
 async function response(res: Response, id: string) {
   const mime = res.headers.get("content-type")?.split(";")[0]?.trim();
   if (
@@ -57,50 +65,75 @@ async function response(res: Response, id: string) {
     await reader.cancel().catch(() => {});
   }
 }
-const liveCartTools = new Set([
+
+const legacyLiveCartTools = new Set([
   "get_cart",
   "create_cart",
   "update_cart",
   "discover_vouchers",
 ]);
-const liveReads = new Set([
+const legacyLiveReads = new Set([
   "get_saved_addresses",
   "search_restaurants",
   "get_restaurant_menu",
   "get_order_status",
   "get_order_timeline",
 ]);
+const defaultRetryableReads = new Set(["get_saved_addresses"]);
+
+function resolvePolicy(
+  resource: string,
+  policyOrLiveCart?: boolean | McpPolicy,
+): McpPolicy {
+  if (policyOrLiveCart && typeof policyOrLiveCart === "object") {
+    return policyOrLiveCart;
+  }
+  const liveCart = policyOrLiveCart === true;
+  if (resource === "https://console-api.chowdeck.com/mcp") {
+    return { retryableReadTools: defaultRetryableReads };
+  }
+  const allowedTools = new Set(legacyLiveReads);
+  if (resource === "https://api.chowdeck.com/mcp" && liveCart) {
+    for (const tool of legacyLiveCartTools) allowedTools.add(tool);
+  }
+  return {
+    allowedTools,
+    retryableReadTools: defaultRetryableReads,
+  };
+}
+
 // SDK schemas with single-dispatch HTTP. Only explicit read operations may retry.
 export function transport(
   resource: string,
   token: string,
   request: typeof fetch,
   revision: () => string,
-  liveCart = false,
+  policyOrLiveCart: boolean | McpPolicy = false,
 ) {
+  const policy = resolvePolicy(resource, policyOrLiveCart);
+  const retryableReads = policy.retryableReadTools ?? defaultRetryableReads;
   return async function send(method: string, params: object) {
+    const isLifecycle = [
+      "initialize",
+      "notifications/initialized",
+      "tools/list",
+    ].includes(method);
+    const toolName =
+      method === "tools/call" &&
+      "name" in params &&
+      typeof params.name === "string"
+        ? params.name
+        : undefined;
     if (
-      resource !== "https://console-api.chowdeck.com/mcp" &&
-      !["initialize", "notifications/initialized", "tools/list"].includes(
-        method,
-      ) &&
-      !(
-        method === "tools/call" &&
-        "name" in params &&
-        typeof params.name === "string" &&
-        (liveReads.has(params.name) ||
-          (resource === "https://api.chowdeck.com/mcp" &&
-            liveCart &&
-            liveCartTools.has(params.name)))
-      )
+      policy.allowedTools !== undefined &&
+      !isLifecycle &&
+      (!toolName || !policy.allowedTools.has(toolName))
     )
       throw Error("Read-only MCP connection");
     const version = revision();
     const read =
       method === "tools/list" ||
-      (method === "tools/call" &&
-        "name" in params &&
-        params.name === "get_saved_addresses");
+      (toolName !== undefined && retryableReads.has(toolName));
     const id = randomUUID(),
       notify = method === "notifications/initialized";
     for (let attempt = 0; ; attempt++) {
@@ -121,7 +154,7 @@ export function transport(
           params,
         }),
       });
-      if (res.headers.has("mcp-session-id"))
+      if (!policy.allowStatefulSession && res.headers.has("mcp-session-id"))
         throw Error("Unexpected stateful server");
       if (!res.ok) {
         await res.body?.cancel();
@@ -150,17 +183,24 @@ export function transport(
     }
   };
 }
+
 export function client(
   resource: string,
   token: string,
   request = fetch,
-  liveCart = false,
+  policyOrLiveCart: boolean | McpPolicy = false,
 ) {
   let version = "",
     tools:
       | Awaited<ReturnType<typeof ListToolsResultSchema.parse>>["tools"]
       | undefined;
-  const send = transport(resource, token, request, () => version, liveCart);
+  const send = transport(
+    resource,
+    token,
+    request,
+    () => version,
+    policyOrLiveCart,
+  );
   async function list() {
     if (tools) return tools;
     const init = InitializeResultSchema.parse(
@@ -194,6 +234,28 @@ export function client(
     }
     throw Error("Excessive tool pages");
   }
+  async function probeTool(
+    toolName: string,
+    requiredScope: string,
+    scopes: string,
+    args: Record<string, unknown> = {},
+  ) {
+    if (
+      (requiredScope && !scopes.split(" ").includes(requiredScope)) ||
+      !(await list()).some((t) => t.name === toolName)
+    )
+      throw Error("Read unavailable");
+    const result = CallToolResultSchema.parse(
+      await send("tools/call", {
+        name: toolName,
+        arguments: args,
+      }),
+    );
+    if (result.isError) throw Error("Tool error");
+    if (result.structuredContent?.status !== "success")
+      throw Error("Application failure");
+    return result.structuredContent;
+  }
   return {
     list,
     async call(name: string, args: Record<string, unknown>) {
@@ -206,23 +268,9 @@ export function client(
         throw Error("Unverified tool outcome");
       return result.structuredContent.data;
     },
-    async addresses(scopes: string) {
-      if (
-        !scopes.split(" ").includes("addresses:read") ||
-        !(await list()).some((t) => t.name === "get_saved_addresses")
-      )
-        throw Error("Read unavailable");
-      const result = CallToolResultSchema.parse(
-        await send("tools/call", {
-          name: "get_saved_addresses",
-          arguments: {},
-        }),
-      );
-      if (result.isError) throw Error("Tool error");
-      if (result.structuredContent?.status !== "success")
-        throw Error("Application failure");
-      return result.structuredContent;
-    },
+    probeTool,
+    addresses: (scopes: string) =>
+      probeTool("get_saved_addresses", "addresses:read", scopes),
     protocol: () => version,
   };
 }

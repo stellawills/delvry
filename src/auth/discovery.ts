@@ -1,11 +1,19 @@
 import { z } from "zod";
 import type { Config } from "../storage/types.js";
-export async function discover(config: Config, request = fetch) {
-  const origin =
-    config.CHOWDECK_ENV === "sandbox"
-      ? "https://console-api.chowdeck.com"
-      : "https://api.chowdeck.com";
-  const resource = origin + "/mcp";
+import type {
+  ProviderOAuthConfig,
+  ProviderOAuthSpec,
+} from "../providers/types.js";
+import { chowdeckOAuthSpec } from "../providers/chowdeck.js";
+
+export async function discover<TConfig extends ProviderOAuthConfig = Config>(
+  config: TConfig,
+  request = fetch,
+  spec: ProviderOAuthSpec<TConfig> = chowdeckOAuthSpec as unknown as ProviderOAuthSpec<TConfig>,
+) {
+  const environment = spec.environment(config);
+  const origin = spec.origin(config);
+  const resource = spec.resource(config);
   const base = config.PUBLIC_BASE_URL;
   if (!base) throw Error("PUBLIC_BASE_URL required");
   const get = async (path: string) => {
@@ -31,42 +39,32 @@ export async function discover(config: Config, request = fetch) {
   const metadata = z
     .object({
       issuer: z.literal(origin),
-      authorization_endpoint: z.literal(origin + "/oauth/authorize"),
-      token_endpoint: z.literal(origin + "/oauth/token"),
+      authorization_endpoint: z.literal(spec.authorizationEndpoint(origin)),
+      token_endpoint: z.literal(spec.tokenEndpoint(origin)),
       client_id_metadata_document_supported: z.literal(true),
       code_challenge_methods_supported: scopes,
       scopes_supported: scopes,
       authorization_response_iss_parameter_supported: z.boolean().optional(),
     })
     .parse(a);
-  const liveScopes = ["addresses:read", "catalog:read", "orders:read"];
-  if (config.CHOWDECK_LIVE_CART === "true") liveScopes.push("cart:write");
-  const requested = (
-    config.CHOWDECK_ENV === "production"
-      ? liveScopes
-      : [
-          "addresses:read",
-          "addresses:write",
-          "catalog:read",
-          "cart:write",
-          "checkout:write",
-          "orders:read",
-        ]
-  ).filter(
+  const desiredScopes = spec.requestedScopes(config);
+  const requested = desiredScopes.filter(
     (s) =>
       metadata.scopes_supported.includes(s) &&
       protectedResource.scopes_supported.includes(s),
   );
   if (
     !requested.length ||
-    (config.CHOWDECK_ENV === "production" &&
-      requested.length !== liveScopes.length) ||
+    (spec.requireAllScopes(config) &&
+      requested.length !== desiredScopes.length) ||
     !protectedResource.authorization_servers.includes(origin) ||
     !metadata.code_challenge_methods_supported.includes("S256")
   )
     throw Error("Incompatible OAuth metadata");
-  const client_id = base + "/oauth/client-metadata.json",
-    redirect_uri = base + "/oauth/callback";
+  const cimdPath = spec.cimdPath ?? "/oauth/client-metadata.json";
+  const callbackPath = spec.callbackPath ?? "/oauth/callback";
+  const client_id = base + cimdPath,
+    redirect_uri = base + callbackPath;
   const cimd = {
     client_id,
     client_name: "delvry",
@@ -76,6 +74,16 @@ export async function discover(config: Config, request = fetch) {
     response_types: ["code"],
     token_endpoint_auth_method: "none",
   };
-  return { metadata, resource, cimd, redirect_uri, scope: requested.join(" ") };
+  return {
+    provider: spec.id,
+    environment,
+    cimdPath,
+    callbackPath,
+    metadata,
+    resource,
+    cimd,
+    redirect_uri,
+    scope: requested.join(" "),
+  };
 }
 export type Discovery = Awaited<ReturnType<typeof discover>>;

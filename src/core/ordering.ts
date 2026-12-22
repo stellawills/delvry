@@ -3,18 +3,51 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { openStorage } from "../storage/factory.js";
 import type { Owner } from "../storage/types.js";
-import type { Args, Provider, Call } from "../providers/chowdeck.js";
-import { money } from "./currency.js";
+import {
+  FAIL_SAFE_LIVE_POLICY,
+  FULL_CAPABILITIES,
+  entityIdSchema,
+  type Args,
+  type Call,
+  type DeliveryProvider,
+  type EntityId,
+  type OrderIdFormat,
+  type ProviderCapabilities,
+  type ProviderLivePolicy,
+  type ProviderMeta,
+  type ProviderRunner,
+} from "../providers/types.js";
+import { DEFAULT_CURRENCIES, money } from "./currency.js";
+
 export type Storage = Awaited<ReturnType<typeof openStorage>>;
 type Repo = Parameters<Parameters<Storage["transaction"]>[1]>[0];
-const id = z.union([z.string().min(1).max(128), z.number().int().positive()]);
-function recoveryId(value: string | number) {
-  const raw = String(id.parse(value)).trim();
-  if (!raw || /^0+$/.test(raw) || /^[+-]\d+$/.test(raw))
+const id = entityIdSchema;
+function recoveryId(
+  value: string | number,
+  format: OrderIdFormat = "auto",
+): EntityId {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value <= 0)
+      throw Error("Invalid order ID");
+    return format === "string" ? String(value) : value;
+  }
+  const raw = z.string().trim().min(1).max(128).parse(value);
+  if (/[\r\n\0]/.test(raw)) throw Error("Invalid order ID");
+  if (format === "string") {
+    if (/^0+$/.test(raw)) throw Error("Invalid order ID");
+    return raw;
+  }
+  if (/^0+$/.test(raw) || /^[+-]\d+$/.test(raw))
     throw Error("Invalid order ID");
-  return /^[1-9]\d*$/.test(raw) && Number.isSafeInteger(Number(raw))
-    ? Number(raw)
-    : raw;
+  const isSafeNumeric =
+    /^[1-9]\d*$/.test(raw) &&
+    Number.isSafeInteger(Number(raw)) &&
+    String(Number(raw)) === raw;
+  if (format === "number") {
+    if (!isSafeNumeric) throw Error("Invalid order ID");
+    return Number(raw);
+  }
+  return isSafeNumeric ? Number(raw) : raw;
 }
 function cartTerms(value: unknown) {
   const parsed = cartSchema.safeParse(value);
@@ -102,12 +135,93 @@ const readTools = [
   "get_voucher_balances",
   "get_payment_options",
 ] as const;
+
+type ReadTool = (typeof readTools)[number];
+
+const readToolCapabilities: Record<ReadTool, keyof ProviderCapabilities> = {
+  get_saved_addresses: "addresses",
+  search_addresses: "addressWrite",
+  resolve_address: "addressWrite",
+  search_restaurants: "search",
+  get_restaurant_menu: "menu",
+  discover_vouchers: "vouchers",
+  get_cart: "cart",
+  get_voucher_balances: "vouchers",
+  get_payment_options: "checkout",
+};
+
+type LiveGate = Exclude<
+  keyof ProviderLivePolicy,
+  "cartWriteScope" | "allowBackgroundTracking"
+>;
+
+const readToolLiveGate: Partial<Record<ReadTool, LiveGate>> = {
+  search_addresses: "allowAddressWrites",
+  resolve_address: "allowAddressWrites",
+  discover_vouchers: "allowVoucherDiscovery",
+  get_cart: "allowCartWrites",
+  get_voucher_balances: "allowVoucherRedemption",
+  get_payment_options: "allowCheckout",
+};
+
+function normalizeProvider(
+  provider: DeliveryProvider | ProviderRunner,
+): DeliveryProvider {
+  if (typeof provider !== "function") {
+    return {
+      ...provider,
+      livePolicy: provider.livePolicy ?? FAIL_SAFE_LIVE_POLICY,
+      orderIdFormat:
+        provider.orderIdFormat ??
+        (provider.id === "chowdeck" ? "auto" : "string"),
+    };
+  }
+  return {
+    id: "chowdeck",
+    displayName: "Chowdeck",
+    capabilities: FULL_CAPABILITIES,
+    supportedCurrencies: DEFAULT_CURRENCIES,
+    orderIdFormat: "auto",
+    run: provider,
+  };
+}
+
 export function ordering(
   db: Storage,
-  provider: Provider,
+  provider: DeliveryProvider | ProviderRunner,
   environment: Owner["environment"],
   now = Date.now,
 ) {
+  const resolved = normalizeProvider(provider);
+  const orderIdFormat = resolved.orderIdFormat ?? "string";
+  const meta: ProviderMeta = {
+    id: resolved.id,
+    displayName: resolved.displayName,
+    capabilities: resolved.capabilities,
+    supportedCurrencies: resolved.supportedCurrencies,
+    livePolicy: resolved.livePolicy,
+    staticSessionGeneration: resolved.staticSessionGeneration,
+    orderIdFormat,
+  };
+  const requireCapability = (cap: keyof ProviderCapabilities) => {
+    if (!resolved.capabilities[cap])
+      throw Error(`${resolved.displayName} does not support ${cap}`);
+  };
+  const requireLiveAllowed = (gate: LiveGate) => {
+    if (environment !== "production") return;
+    if (resolved.livePolicy) {
+      if (!resolved.livePolicy[gate])
+        throw Error(`${resolved.displayName} live policy disables ${gate}`);
+      return;
+    }
+    // Legacy bare Chowdeck test runners never permit live checkout, address saves, or voucher claims.
+    if (
+      gate === "allowCheckout" ||
+      gate === "allowAddressWrites" ||
+      gate === "allowVoucherRedemption"
+    )
+      throw Error(`${resolved.displayName} live policy disables ${gate}`);
+  };
   function forUser(ctx: Context) {
     const user = ctx.sender;
     ensure(
@@ -118,13 +232,21 @@ export function ordering(
     );
     const owner = {
       user_id: "tg-" + user,
-      provider: "chowdeck",
+      provider: resolved.id,
       environment,
     } as const;
     const tx = <T>(fn: (r: Repo) => Promise<T>) => db.transaction(owner, fn);
     const run = <T>(job: (generation: string, call: Call) => Promise<T>) =>
-      provider(user, job);
+      resolved.run(user, job);
     async function invalidate(r: Repo) {
+      if (!(await r.list("channel_users")).length) {
+        await r.insert("channel_users", {
+          channel: "telegram",
+          external_user_id: user,
+          ai_enabled: 0,
+          created_at: now(),
+        });
+      }
       const [session] = await r.list("conversation_sessions");
       const fields = {
         revision: Number(session?.revision ?? 0) + 1,
@@ -185,7 +307,9 @@ export function ordering(
         throw e;
       }
     }
-    function prepare(vendor: number, args: Args, deliver: Deliver) {
+    async function prepare(vendor: EntityId, args: Args, deliver: Deliver) {
+      requireCapability("checkout");
+      requireLiveAllowed("allowCheckout");
       return run(async (generation, call) => {
         const revision = await tx(change);
         const cart = cartSchema.parse(
@@ -200,7 +324,11 @@ export function ordering(
           }),
         );
         const { currency, amounts } = prepared.quote;
-        const total = money(amounts.total, currency);
+        const total = money(
+          amounts.total,
+          currency,
+          resolved.supportedCurrencies,
+        );
         await stage(
           generation,
           "checkout",
@@ -213,8 +341,10 @@ export function ordering(
         );
       });
     }
-    function address(resolved: Args, deliver: Deliver) {
-      const fields = addressFields.parse(resolved);
+    async function address(resolvedAddress: Args, deliver: Deliver) {
+      requireCapability("addressWrite");
+      requireLiveAllowed("allowAddressWrites");
+      const fields = addressFields.parse(resolvedAddress);
       return run(async (generation, call) => {
         const revision = await tx(change);
         await call("get_saved_addresses", {});
@@ -274,11 +404,17 @@ export function ordering(
         );
       });
     }
-    function act(
+    async function act(
       card: Pick<Card, "kind" | "ref">,
       message_id: string,
       approve: boolean,
     ) {
+      requireCapability(card.kind === "checkout" ? "checkout" : "addressWrite");
+      if (approve) {
+        requireLiveAllowed(
+          card.kind === "checkout" ? "allowCheckout" : "allowAddressWrites",
+        );
+      }
       return run(async (generation, call) => {
         const match = {
           id: card.ref,
@@ -365,7 +501,9 @@ export function ordering(
               },
             ),
           );
-          throw Error("Outcome unknown. Check Chowdeck before ordering again.");
+          throw Error(
+            `Outcome unknown. Check ${resolved.displayName} before ordering again.`,
+          );
         }
       });
     }
@@ -411,7 +549,8 @@ export function ordering(
             if (
               !(await r.list("oauth_tokens")).length &&
               !(await r.list("oauth_states")).length &&
-              !(await r.list("pending_oauth_links")).length
+              !(await r.list("pending_oauth_links")).length &&
+              !(await r.hasOtherProviderRows())
             )
               await r.remove("channel_users");
             return;
@@ -428,7 +567,7 @@ export function ordering(
           );
         });
       }
-      const order = recoveryId(decision.order);
+      const order = recoveryId(decision.order, orderIdFormat);
       return run(async (generation, call) => {
         const [a] = await tx((r) =>
           r.list("checkout_attempts", { id: attempt, status: "uncertain" }),
@@ -444,8 +583,12 @@ export function ordering(
             checkout_id: id.optional(),
           })
           .parse(await call("get_order_status", { order_id: order }));
+        const idMatches =
+          orderIdFormat === "auto"
+            ? String(remote.order_id) === String(order)
+            : remote.order_id === order;
         ensure(
-          String(remote.order_id) === String(order) &&
+          idMatches &&
             remote.vendor_id === s.cart.vendor_id &&
             remote.total === s.prepared.quote.amounts.total &&
             remote.currency === s.prepared.quote.currency,
@@ -455,10 +598,12 @@ export function ordering(
             ? String(a.provider_order_id) === String(order)
             : remote.checkout_id === s.prepared.checkout_id,
         );
-        await finish(attempt, s, order, generation);
+        await finish(attempt, s, remote.order_id, generation);
       });
     }
-    function edit(tool: "create_cart" | "update_cart", args: Args) {
+    async function edit(tool: "create_cart" | "update_cart", args: Args) {
+      requireCapability("cart");
+      requireLiveAllowed("allowCartWrites");
       ensure(tool === "create_cart" || tool === "update_cart");
       return run(async (_, call) => {
         await tx(change);
@@ -466,8 +611,10 @@ export function ordering(
         return call("get_cart", { vendor_id: args.vendor_id });
       });
     }
-    function voucher(code: string, currency: string, answer?: string) {
-      money(0, currency);
+    async function voucher(code: string, currency: string, answer?: string) {
+      requireCapability("vouchers");
+      requireLiveAllowed("allowVoucherRedemption");
+      money(0, currency, resolved.supportedCurrencies);
       return run(async (_, call) => {
         await tx(change);
         const balances = await call("get_voucher_balances", { currency });
@@ -481,11 +628,15 @@ export function ordering(
         });
       });
     }
-    function read(tool: (typeof readTools)[number], args: Args) {
+    async function read(tool: ReadTool, args: Args) {
       ensure(readTools.includes(tool));
+      requireCapability(readToolCapabilities[tool]);
+      const gate = readToolLiveGate[tool];
+      if (gate) requireLiveAllowed(gate);
       return run((_, call) => call(tool, args));
     }
     async function track(key: string, includeTimeline = false) {
+      requireCapability("tracking");
       return run(async (generation, call) => {
         const [row] = await tx((r) => r.list("orders", { id: key }));
         if (!row) throw Error("Unknown order");
@@ -539,6 +690,7 @@ export function ordering(
       });
     }
     return {
+      provider: meta,
       prepare,
       address,
       act,
@@ -551,5 +703,5 @@ export function ordering(
       invalidate: () => run(() => tx(invalidate)),
     };
   }
-  return forUser;
+  return Object.assign(forUser, { provider: meta, environment });
 }

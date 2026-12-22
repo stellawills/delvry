@@ -1,11 +1,12 @@
 import { Bot, InlineKeyboard } from "grammy";
 import type { Config } from "../../storage/types.js";
-import type { oauth } from "../../auth/oauth.js";
+import type { ProviderAuthSession } from "../../providers/types.js";
 import { registerOrdering, type Renderer } from "./commands.js";
 import type { Storage, ordering } from "../../core/ordering.js";
+
 export function telegram(
   cfg: Config,
-  auth: Omit<ReturnType<typeof oauth>, "connection">,
+  auth: ProviderAuthSession,
   backend?: {
     db: Storage;
     orders: ReturnType<typeof ordering>;
@@ -14,6 +15,12 @@ export function telegram(
   },
 ) {
   if (!cfg.TELEGRAM_BOT_TOKEN) throw Error("Telegram token required");
+  const providerId = backend?.orders.provider.id ?? auth.provider ?? "chowdeck";
+  const providerName =
+    backend?.orders.provider.displayName ?? auth.displayName ?? "Chowdeck";
+  const environment =
+    backend?.orders.environment ?? auth.environment ?? cfg.CHOWDECK_ENV;
+  const supportsOAuth = auth.supportsOAuth !== false;
   const bot = new Bot(cfg.TELEGRAM_BOT_TOKEN);
   const allowed = (id: string) =>
     cfg.TELEGRAM_ALLOWED_USER_IDS?.includes(id) ?? true;
@@ -49,13 +56,28 @@ export function telegram(
   });
   async function startLogin(chatId: string) {
     handlers?.reset(chatId, true);
+    if (!supportsOAuth) {
+      if (handlers) {
+        await handlers.home(chatId);
+        return;
+      }
+      await bot.api.sendMessage(
+        chatId,
+        `✅ ${providerName} is already configured. Send /menu to browse.`,
+        { protect_content: true },
+      );
+      return;
+    }
     const url = await auth.login(chatId);
     const sent = await bot.api.sendMessage(
       chatId,
-      "🍽️ Welcome to delvry!\n\n🔐 Tap below to sign in with your Chowdeck account. Keep this link private.",
+      `🍽️ Welcome to delvry!\n\n🔐 Tap below to sign in with your ${providerName} account. Keep this link private.`,
       {
         protect_content: true,
-        reply_markup: new InlineKeyboard().url("🔐 Sign in with Chowdeck", url),
+        reply_markup: new InlineKeyboard().url(
+          `🔐 Sign in with ${providerName}`,
+          url,
+        ),
       },
     );
     if (
@@ -76,14 +98,18 @@ export function telegram(
   bot.command("start", async (ctx) => {
     const user = String(ctx.chat.id);
     if (backend && handlers) {
-      const linked = await backend.db.transaction(
-        {
-          user_id: "tg-" + user,
-          provider: "chowdeck",
-          environment: cfg.CHOWDECK_ENV,
-        },
-        async (r) => (await r.list("oauth_tokens")).length > 0,
-      );
+      const linked = auth.isLinked
+        ? await auth.isLinked(user)
+        : !supportsOAuth
+          ? true
+          : await backend.db.transaction(
+              {
+                user_id: "tg-" + user,
+                provider: providerId,
+                environment,
+              },
+              async (r) => (await r.list("oauth_tokens")).length > 0,
+            );
       if (linked) {
         await handlers.home(user);
         return;
@@ -97,13 +123,13 @@ export function telegram(
     loginMessages.delete(user);
     await auth.logout(user);
     await ctx.reply(
-      "👋 Disconnected from Chowdeck. Send /login anytime to reconnect.",
+      `👋 Disconnected from ${providerName}. Send /login anytime to reconnect.`,
     );
   });
   bot.command("status", async (ctx) => {
     const result = await auth.probe(String(ctx.chat.id));
     await ctx.reply(
-      "✅ Connected to Chowdeck\n\n" +
+      `✅ Connected to ${providerName}\n\n` +
         `🔌 MCP: ${result.protocol}\n` +
         `🧰 Tools available: ${result.count}\n` +
         `💳 Payment tools: ${result.paymentSchemas.join(", ") || "none"}`,
@@ -111,7 +137,7 @@ export function telegram(
   });
   bot.callbackQuery(/^link:([yn]):([\w-]{43})$/, async (ctx) => {
     const message = ctx.callbackQuery.message;
-    if (!message) return;
+    if (!message || !supportsOAuth || !auth.confirm) return;
     const yes = ctx.match[1] === "y";
     handlers?.reset(String(ctx.from.id), true);
     await auth.confirm(
@@ -145,7 +171,7 @@ export function telegram(
   async function deliver(id: string, ref?: string) {
     if (!allowed(id)) throw Error("Access denied");
     const text = ref
-      ? "🔐 Confirm Account Link\n\nOnly tap Confirm if you just signed in to your own Chowdeck account."
+      ? `🔐 Confirm Account Link\n\nOnly tap Confirm if you just signed in to your own ${providerName} account.`
       : "❌ Login cancelled.";
     const reply_markup = ref
       ? new InlineKeyboard()

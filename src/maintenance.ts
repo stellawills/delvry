@@ -1,11 +1,18 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { loadConfig } from "./config/env.js";
+import { getProviderPlugin } from "./providers/registry.js";
 import { openStorage } from "./storage/factory.js";
 async function maintain() {
   const [action, path] = process.argv.slice(2);
   const cfg = loadConfig();
-  if (cfg.CHOWDECK_ENV !== "sandbox") throw Error("Sandbox only");
-  const db = await openStorage(cfg);
+  const plugin = getProviderPlugin(cfg.DELIVERY_PROVIDER);
+  const providerConfig = plugin.loadConfig(process.env);
+  const environment = plugin.resolveEnvironment(providerConfig);
+  if (environment !== "sandbox") throw Error("Sandbox only");
+  const db = await openStorage(cfg, undefined, {
+    defaultEnvironment: environment,
+    providerEnvironments: { [plugin.id]: environment },
+  });
   try {
     switch (action) {
       case "verify":
