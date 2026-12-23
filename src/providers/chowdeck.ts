@@ -28,6 +28,8 @@ export function validateChowdeckConfigRules(
     CHOWDECK_ENV: "sandbox" | "production";
     CHOWDECK_LIVE_READ_ONLY: "true" | "false";
     CHOWDECK_LIVE_CART: "true" | "false";
+    CHOWDECK_LIVE_CHECKOUT_PREVIEW?: "true" | "false";
+    CHOWDECK_LIVE_FULL?: "true" | "false";
     DATABASE_TYPE: "sqlite" | "postgres" | "mysql";
     SQLITE_PATH: string;
     TELEGRAM_ALLOWED_USER_IDS?: readonly string[];
@@ -37,26 +39,37 @@ export function validateChowdeckConfigRules(
   invalid: (key: string) => void,
 ) {
   const live = cfg.CHOWDECK_ENV === "production";
+  const readOnly = cfg.CHOWDECK_LIVE_READ_ONLY === "true";
   const cart = cfg.CHOWDECK_LIVE_CART === "true";
-  if (
-    (cart && !live) ||
-    (cfg.CHOWDECK_LIVE_READ_ONLY === "true") !== (live && !cart)
-  )
+  const preview = cfg.CHOWDECK_LIVE_CHECKOUT_PREVIEW === "true";
+  const full = cfg.CHOWDECK_LIVE_FULL === "true";
+  const enabledModes =
+    Number(readOnly) + Number(cart) + Number(preview) + Number(full);
+  if (live ? enabledModes !== 1 : enabledModes !== 0)
     invalid("CHOWDECK_LIVE_READ_ONLY");
   if (live) {
-    if (cfg.TELEGRAM_ALLOWED_USER_IDS?.length !== 1)
-      invalid("TELEGRAM_ALLOWED_USER_IDS");
-    if (cfg.LLM_PROVIDER) invalid("LLM_PROVIDER");
-    if (cfg.DATABASE_TYPE !== "sqlite") invalid("DATABASE_TYPE");
     if (!cfg.ENCRYPTION_ACTIVE_KEY_ID) invalid("ENCRYPTION_ACTIVE_KEY_ID");
+    if (!full) {
+      if (cfg.TELEGRAM_ALLOWED_USER_IDS?.length !== 1)
+        invalid("TELEGRAM_ALLOWED_USER_IDS");
+      if (cfg.LLM_PROVIDER) invalid("LLM_PROVIDER");
+      if (cfg.DATABASE_TYPE !== "sqlite") invalid("DATABASE_TYPE");
+    }
   }
-  if (
-    cfg.DATABASE_TYPE === "sqlite" &&
-    live !==
-      (resolve(cfg.SQLITE_PATH).toLowerCase() ===
-        resolve("data/live-readonly.sqlite").toLowerCase())
-  )
-    invalid("SQLITE_PATH");
+  if (cfg.DATABASE_TYPE === "sqlite") {
+    const resolved = resolve(cfg.SQLITE_PATH).toLowerCase();
+    const isLiveTestingDb =
+      resolved === resolve("data/live-readonly.sqlite").toLowerCase();
+    const isSandboxDb =
+      resolved === resolve("data/sandbox.sqlite").toLowerCase();
+    if (live && !full) {
+      if (!isLiveTestingDb) invalid("SQLITE_PATH");
+    } else if (live && full) {
+      if (isLiveTestingDb || isSandboxDb) invalid("SQLITE_PATH");
+    } else if (isLiveTestingDb) {
+      invalid("SQLITE_PATH");
+    }
+  }
 }
 
 const chowdeckEnvSchema = z
@@ -64,6 +77,8 @@ const chowdeckEnvSchema = z
     CHOWDECK_ENV: z.enum(["sandbox", "production"]).default("sandbox"),
     CHOWDECK_LIVE_READ_ONLY: z.enum(["true", "false"]).default("false"),
     CHOWDECK_LIVE_CART: z.enum(["true", "false"]).default("false"),
+    CHOWDECK_LIVE_CHECKOUT_PREVIEW: z.enum(["true", "false"]).default("false"),
+    CHOWDECK_LIVE_FULL: z.enum(["true", "false"]).default("false"),
     DATABASE_TYPE: z.enum(["sqlite", "postgres", "mysql"]).default("sqlite"),
     SQLITE_PATH: z.string().trim().min(1).default("./data/delvry.sqlite"),
     PUBLIC_BASE_URL: z
@@ -127,6 +142,7 @@ export function normalizeCart(value: unknown) {
     .object({
       id: z.union([z.number().int().positive(), z.string().min(1)]),
       vendor_id: z.number().int().positive(),
+      vendor_name: z.string().nullish(),
       address_id: z.number().int().positive(),
       total_price: z.number().int().nonnegative(),
       currency: z.string(),
@@ -137,17 +153,29 @@ export function normalizeCart(value: unknown) {
   return {
     cart_id: raw.id,
     vendor_id: raw.vendor_id,
+    ...(raw.vendor_name?.trim() ? { vendor_name: raw.vendor_name.trim() } : {}),
     address_id: raw.address_id,
     currency: raw.currency,
     total: raw.total_price,
-    customer_vendor_note: raw.customer_vendor_note ?? undefined,
-    customer_delivery_note: raw.customer_delivery_note ?? undefined,
-    items: lines.map(({ price_per_quantity, pack_reference, ...line }) => ({
-      ...line,
-      name: line.name?.trim().replace(/\s+/g, " "),
-      pack_reference: pack_reference ?? undefined,
-      price: price_per_quantity,
-    })),
+    ...(raw.customer_vendor_note != null
+      ? { customer_vendor_note: raw.customer_vendor_note }
+      : {}),
+    ...(raw.customer_delivery_note != null
+      ? { customer_delivery_note: raw.customer_delivery_note }
+      : {}),
+    items: lines.map(
+      ({ price_per_quantity, pack_reference, name, ...line }) => {
+        const normalizedName = name?.trim().replace(/\s+/g, " ");
+        return {
+          ...line,
+          ...(normalizedName !== undefined ? { name: normalizedName } : {}),
+          ...(pack_reference != null ? { pack_reference } : {}),
+          ...(price_per_quantity !== undefined
+            ? { price: price_per_quantity }
+            : {}),
+        };
+      },
+    ),
   };
 }
 
@@ -187,6 +215,11 @@ const liveCartTools = [
   "discover_vouchers",
 ] as const;
 
+const liveCheckoutPreviewTools = [
+  "get_payment_options",
+  "prepare_checkout",
+] as const;
+
 const retryableReads: ReadonlySet<string> = new Set(["get_saved_addresses"]);
 
 export const CHOWDECK_CURRENCIES = DEFAULT_CURRENCIES;
@@ -195,7 +228,10 @@ export const CHOWDECK_CAPABILITIES = FULL_CAPABILITIES;
 type ChowdeckPolicyConfig = Pick<
   Config,
   "CHOWDECK_ENV" | "CHOWDECK_LIVE_CART" | "PUBLIC_BASE_URL"
->;
+> & {
+  CHOWDECK_LIVE_CHECKOUT_PREVIEW?: "true" | "false";
+  CHOWDECK_LIVE_FULL?: "true" | "false";
+};
 
 export const chowdeckOAuthSpec: ProviderOAuthSpec<ChowdeckPolicyConfig> = {
   id: "chowdeck",
@@ -212,9 +248,18 @@ export const chowdeckOAuthSpec: ProviderOAuthSpec<ChowdeckPolicyConfig> = {
   authorizationEndpoint: (origin) => origin + "/oauth/authorize",
   tokenEndpoint: (origin) => origin + "/oauth/token",
   requestedScopes: (cfg) => {
-    if (cfg.CHOWDECK_ENV === "production") {
+    if (
+      cfg.CHOWDECK_ENV === "production" &&
+      cfg.CHOWDECK_LIVE_FULL !== "true"
+    ) {
       const scopes = ["addresses:read", "catalog:read", "orders:read"];
-      if (cfg.CHOWDECK_LIVE_CART === "true") scopes.push("cart:write");
+      if (
+        cfg.CHOWDECK_LIVE_CART === "true" ||
+        cfg.CHOWDECK_LIVE_CHECKOUT_PREVIEW === "true"
+      )
+        scopes.push("cart:write");
+      if (cfg.CHOWDECK_LIVE_CHECKOUT_PREVIEW === "true")
+        scopes.push("checkout:write");
       return scopes;
     }
     return [
@@ -229,15 +274,24 @@ export const chowdeckOAuthSpec: ProviderOAuthSpec<ChowdeckPolicyConfig> = {
   requireAllScopes: (cfg) => cfg.CHOWDECK_ENV === "production",
   strictGrantCheck: (cfg) => cfg.CHOWDECK_ENV === "production",
   mcpPolicy: (cfg, grantedScopes) => {
-    if (cfg.CHOWDECK_ENV === "sandbox") {
+    if (cfg.CHOWDECK_ENV === "sandbox" || cfg.CHOWDECK_LIVE_FULL === "true") {
       return { retryableReadTools: retryableReads };
     }
+    const scopes = grantedScopes.split(" ");
     const allowedTools = new Set<string>(liveReads);
     if (
-      cfg.CHOWDECK_LIVE_CART === "true" &&
-      grantedScopes.split(" ").includes("cart:write")
+      (cfg.CHOWDECK_LIVE_CART === "true" ||
+        cfg.CHOWDECK_LIVE_CHECKOUT_PREVIEW === "true") &&
+      scopes.includes("cart:write")
     ) {
       for (const tool of liveCartTools) allowedTools.add(tool);
+    }
+    if (
+      cfg.CHOWDECK_LIVE_CHECKOUT_PREVIEW === "true" &&
+      scopes.includes("checkout:write")
+    ) {
+      // Never allow confirm_checkout, claim_voucher, or save_address in preview mode.
+      for (const tool of liveCheckoutPreviewTools) allowedTools.add(tool);
     }
     return { allowedTools, retryableReadTools: retryableReads };
   },
@@ -249,8 +303,35 @@ export const chowdeckOAuthSpec: ProviderOAuthSpec<ChowdeckPolicyConfig> = {
 };
 
 export function chowdeckLivePolicy(
-  cfg?: Pick<Config, "CHOWDECK_LIVE_CART">,
+  cfg?: Pick<Config, "CHOWDECK_LIVE_CART"> & {
+    CHOWDECK_LIVE_CHECKOUT_PREVIEW?: "true" | "false";
+    CHOWDECK_LIVE_FULL?: "true" | "false";
+  },
 ): ProviderLivePolicy {
+  if (cfg?.CHOWDECK_LIVE_FULL === "true") {
+    return {
+      allowCartWrites: true,
+      allowAddressWrites: true,
+      allowVoucherDiscovery: true,
+      allowVoucherRedemption: true,
+      allowCheckoutPreview: true,
+      allowCheckout: true,
+      allowBackgroundTracking: true,
+      cartWriteScope: "cart:write",
+      checkoutScope: "checkout:write",
+    };
+  }
+  if (cfg?.CHOWDECK_LIVE_CHECKOUT_PREVIEW === "true") {
+    return {
+      ...FAIL_SAFE_LIVE_POLICY,
+      allowCartWrites: true,
+      allowVoucherDiscovery: true,
+      allowCheckoutPreview: true,
+      allowCheckout: false,
+      cartWriteScope: "cart:write",
+      checkoutScope: "checkout:write",
+    };
+  }
   if (cfg?.CHOWDECK_LIVE_CART === "true") {
     return {
       ...FAIL_SAFE_LIVE_POLICY,
@@ -264,7 +345,10 @@ export function chowdeckLivePolicy(
 
 export function chowdeck(
   auth: ProviderConnection,
-  cfg?: Pick<Config, "CHOWDECK_LIVE_CART">,
+  cfg?: Pick<Config, "CHOWDECK_LIVE_CART"> & {
+    CHOWDECK_LIVE_CHECKOUT_PREVIEW?: "true" | "false";
+    CHOWDECK_LIVE_FULL?: "true" | "false";
+  },
 ): DeliveryProvider {
   return {
     id: "chowdeck",
@@ -279,7 +363,11 @@ export function chowdeck(
           if (!scopes.split(" ").includes(permissions[name]))
             throw Error("Scope unavailable");
           const result = await mcp.call(name, args);
-          return name === "get_cart" ? normalizeCart(result) : result;
+          return name === "get_cart" ||
+            name === "create_cart" ||
+            name === "update_cart"
+            ? normalizeCart(result)
+            : result;
         }),
       ),
   };

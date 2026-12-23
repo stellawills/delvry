@@ -1,4 +1,5 @@
 import { it, expect, vi } from "vitest";
+import { LoginRequired } from "../src/auth/oauth.js";
 import { telegram } from "../src/channels/telegram/adapter.js";
 import { loadConfig } from "../src/config/env.js";
 it("limits login to permitted private senders and ignores duplicate updates", async () => {
@@ -130,4 +131,56 @@ it("edits the sign-in message in place through account link confirmation", async
   expect(confirm).toHaveBeenCalledWith("42", ref, "1", true);
   expect(sentCount).toBe(1);
   expect(editedIds).toEqual([1, 1]);
+});
+
+it("replies with a clear login prompt when /status is called while disconnected", async () => {
+  const { bot } = telegram(
+    loadConfig({
+      TELEGRAM_BOT_TOKEN: "fixture",
+      TELEGRAM_ALLOWED_USER_IDS: "42",
+    }),
+    {
+      login: vi.fn(async () => "https://example.org/login"),
+      logout: vi.fn(),
+      callback: vi.fn(),
+      confirm: vi.fn(),
+      probe: vi.fn(async () => {
+        throw new LoginRequired("Login required");
+      }),
+    },
+  );
+  bot.botInfo = {
+    id: 1,
+    is_bot: true,
+    first_name: "bot",
+    username: "test_bot",
+    can_join_groups: false,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const replies: string[] = [];
+  bot.api.config.use(async (_, method, payload) => {
+    if (method === "sendMessage" && "text" in payload) {
+      replies.push(String(payload.text));
+      return { ok: true, result: { message_id: replies.length } as never };
+    }
+    return { ok: true, result: true as never };
+  });
+
+  await bot.handleUpdate({
+    update_id: 1,
+    message: {
+      message_id: 10,
+      date: 1,
+      from: { id: 42, is_bot: false, first_name: "tester" },
+      chat: { id: 42, type: "private", first_name: "tester" },
+      text: "/status",
+      entities: [{ type: "bot_command", offset: 0, length: 7 }],
+    },
+  });
+  expect(replies.at(-1)).toContain("Not connected to Chowdeck");
+  expect(replies.at(-1)).toContain("/login");
 });

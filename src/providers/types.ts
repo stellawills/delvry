@@ -73,9 +73,11 @@ export type ProviderLivePolicy = {
   readonly allowAddressWrites: boolean;
   readonly allowVoucherDiscovery: boolean;
   readonly allowVoucherRedemption: boolean;
+  readonly allowCheckoutPreview?: boolean;
   readonly allowCheckout: boolean;
   readonly allowBackgroundTracking: boolean;
   readonly cartWriteScope?: string;
+  readonly checkoutScope?: string;
 };
 
 export const FAIL_SAFE_LIVE_POLICY: ProviderLivePolicy = {
@@ -83,6 +85,7 @@ export const FAIL_SAFE_LIVE_POLICY: ProviderLivePolicy = {
   allowAddressWrites: false,
   allowVoucherDiscovery: false,
   allowVoucherRedemption: false,
+  allowCheckoutPreview: false,
   allowCheckout: false,
   allowBackgroundTracking: false,
 };

@@ -9,6 +9,7 @@ import {
   type Args,
   type EntityId,
   type ProviderCapabilities,
+  type ProviderEnvironment,
   type ProviderLivePolicy,
 } from "../../providers/types.js";
 import { chowdeckLivePolicy } from "../../providers/chowdeck.js";
@@ -101,6 +102,8 @@ export type RenderContext = {
   readonly providerName?: string;
   readonly capabilities?: ProviderCapabilities;
   readonly supportedCurrencies?: ReadonlySet<string>;
+  readonly environment?: ProviderEnvironment;
+  readonly livePolicy?: ProviderLivePolicy;
 };
 export type Renderer = (
   model: Model,
@@ -120,6 +123,7 @@ type Binding = {
 type State = {
   address?: EntityId;
   vendor?: EntityId;
+  vendorName?: string;
   query?: string;
   codes?: string[];
   tip?: number;
@@ -149,6 +153,8 @@ export function registerOrdering(
     providerName: provider.displayName,
     capabilities: provider.capabilities,
     supportedCurrencies: provider.supportedCurrencies,
+    environment,
+    livePolicy,
   };
   const ai = assistant(cfg, request, Date.now, {
     allowedCurrencies: provider.supportedCurrencies,
@@ -201,6 +207,13 @@ export function registerOrdering(
     for (const [id, entry] of menuCache)
       if (entry.expires <= now) menuCache.delete(id);
     for (const [user, b] of active) if (b.expires <= now) reset(user);
+    if (nav.size > 1000) {
+      for (const id of nav.keys()) if (!active.has(id)) nav.delete(id);
+    }
+    if (vendorNames.size > 1000) {
+      for (const id of vendorNames.keys())
+        if (!active.has(id)) vendorNames.delete(id);
+    }
   };
   function flow(user: string) {
     const api = orders({ sender: user, chat: user, private: true });
@@ -397,14 +410,16 @@ export function registerOrdering(
         return binding;
       }
       async function deliver(card: Card) {
+        const details =
+          card.kind === "checkout" && "cart" in card.details
+            ? {
+                ...card.details,
+                cart: withCartVendorName(card.details.cart),
+              }
+            : card.details;
         return String(
-          (
-            await show(
-              card.kind,
-              { ...card.details, expires: card.expires },
-              card,
-            )
-          ).message,
+          (await show(card.kind, { ...details, expires: card.expires }, card))
+            .message,
         );
       }
       async function save() {
@@ -421,6 +436,22 @@ export function registerOrdering(
       }
       const vendor = () => identifier.parse(s.vendor);
       const address = () => identifier.parse(s.address);
+      function withCartVendorName(raw: unknown) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+        const record = raw as Record<string, unknown>;
+        const existing =
+          typeof record.vendor_name === "string"
+            ? record.vendor_name.trim()
+            : "";
+        if (existing) return raw;
+        const parsedId = entityIdSchema.safeParse(record.vendor_id);
+        const id = parsedId.success ? parsedId.data : undefined;
+        if (id === undefined) return raw;
+        const name =
+          vendorNames.get(user)?.get(id) ??
+          (s.vendor === id ? s.vendorName : undefined);
+        return name ? { ...record, vendor_name: name } : raw;
+      }
       const displayCart = async () => {
         if (s.vendor === undefined) return null;
         const raw = await api.read("get_cart", { vendor_id: vendor() });
@@ -516,11 +547,32 @@ export function registerOrdering(
             expires: Date.now() + 300000,
           });
         }
+        const rawMenuRecord =
+          rawMenu && typeof rawMenu === "object" && !Array.isArray(rawMenu)
+            ? (rawMenu as Record<string, unknown>)
+            : undefined;
+        const menuVendorName =
+          typeof rawMenuRecord?.vendor_name === "string"
+            ? rawMenuRecord.vendor_name.trim()
+            : typeof rawMenuRecord?.name === "string"
+              ? rawMenuRecord.name.trim()
+              : "";
+        if (menuVendorName) {
+          const names = vendorNames.get(user) ?? new Map<EntityId, string>();
+          names.set(vId, menuVendorName);
+          vendorNames.set(user, names);
+          if (s.vendor === vId && s.vendorName !== menuVendorName) {
+            s.vendorName = menuVendorName;
+            await save();
+          }
+        }
         return show("menu", {
           menu: rawMenu,
           page,
           category: catId,
-          vendorName: vendorNames.get(user)?.get(vId),
+          vendorName:
+            vendorNames.get(user)?.get(vId) ??
+            (s.vendor === vId ? s.vendorName : undefined),
         });
       }
       async function options() {
@@ -574,7 +626,7 @@ export function registerOrdering(
           items: checked,
           ...notes,
         });
-        await show("cart", data);
+        await show("cart", withCartVendorName(data));
       }
       if (action.type === "back") {
         const entry = nav.get(user);
@@ -661,7 +713,7 @@ export function registerOrdering(
           case "search":
             return startSearch(arg);
           case "cart":
-            return show("cart", await displayCart());
+            return show("cart", withCartVendorName(await displayCart()));
           case "checkout":
             return options();
           case "vouchers": {
@@ -793,6 +845,7 @@ export function registerOrdering(
           Object.assign(s, {
             address: identifier.parse(action.id),
             vendor: undefined,
+            vendorName: undefined,
             codes: [],
             tip: 0,
           });
@@ -822,6 +875,7 @@ export function registerOrdering(
         case "category": {
           if (action.type === "vendor" && s.vendor !== action.id) {
             s.vendor = identifier.parse(action.id);
+            s.vendorName = vendorNames.get(user)?.get(s.vendor);
             s.tip = 0;
             s.codes = [];
             menuCache.delete(user);
@@ -925,8 +979,12 @@ export function registerOrdering(
           return options();
         case "payment": {
           await getCart();
+          const vId = vendor();
+          const vName =
+            vendorNames.get(user)?.get(vId) ??
+            (s.vendor === vId ? s.vendorName : undefined);
           return api.prepare(
-            vendor(),
+            vId,
             {
               payment_method: action.method,
               ...(action.method === "card"
@@ -939,6 +997,7 @@ export function registerOrdering(
               promo_codes: s.codes ?? [],
             },
             deliver,
+            vName,
           );
         }
         case "approve":
@@ -1116,13 +1175,22 @@ export function registerOrdering(
           : !livePolicy.allowCheckout || !livePolicy.allowAddressWrites)
     )
       return "Checkout, payments and voucher redemption are disabled in live testing.";
+    const isCheckoutPreviewAction =
+      action.type === "payment" ||
+      (action.type === "command" && action.name === "checkout") ||
+      (action.type === "prompt" && action.field === "tip");
+    if (isCheckoutPreviewAction) {
+      if (!livePolicy.allowCheckout && !livePolicy.allowCheckoutPreview)
+        return "Checkout, payments and voucher redemption are disabled in live testing.";
+      if (
+        livePolicy.checkoutScope &&
+        !(await hasRequiredScope(user, livePolicy.checkoutScope))
+      )
+        return "Send /login and approve checkout preview access before viewing payment options.";
+    }
     if (
-      (!livePolicy.allowCheckout &&
-        (action.type === "payment" ||
-          (action.type === "command" && action.name === "checkout") ||
-          (action.type === "prompt" && action.field === "tip"))) ||
-      (!livePolicy.allowVoucherRedemption &&
-        (action.type === "claim" || action.type === "apply"))
+      !livePolicy.allowVoucherRedemption &&
+      (action.type === "claim" || action.type === "apply")
     )
       return "Checkout, payments and voucher redemption are disabled in live testing.";
     if (
@@ -1183,9 +1251,13 @@ export function registerOrdering(
     if (
       !binding ||
       !action ||
-      binding.message !== ctx.callbackQuery.message?.message_id
+      binding.message !== ctx.callbackQuery.message?.message_id ||
+      binding.expires <= Date.now()
     ) {
-      await ctx.answerCallbackQuery();
+      await ctx.answerCallbackQuery({
+        text: "This menu is no longer active. Use the latest message or tap /menu.",
+        show_alert: true,
+      });
       return;
     }
     const cartNotice = await liveNotice(user, action, binding.card?.kind);
@@ -1193,9 +1265,22 @@ export function registerOrdering(
       await ctx.answerCallbackQuery({ text: cartNotice, show_alert: true });
       return;
     }
+    const singleUse =
+      Boolean(binding.card) ||
+      action.type === "approve" ||
+      action.type === "cancel" ||
+      action.type === "erase" ||
+      action.type === "checkedNoOrder";
     reset(user);
     await ctx.answerCallbackQuery();
-    await flow(user)(action, binding);
+    try {
+      await flow(user)(action, binding);
+    } catch (error) {
+      if (!singleUse && !active.has(user) && binding.expires > Date.now()) {
+        active.set(user, binding);
+      }
+      throw error;
+    }
   });
   bot.on("message:text", async (ctx) => {
     const user = String(ctx.chat.id);

@@ -3,12 +3,17 @@ import { loadConfig } from "./config/env.js";
 import { getProviderPlugin } from "./providers/registry.js";
 import { openStorage } from "./storage/factory.js";
 async function maintain() {
-  const [action, path] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  const allowProduction =
+    args.includes("--allow-production") ||
+    process.env.DELVRY_ALLOW_PRODUCTION_MAINTENANCE === "true";
+  const [action, path] = args.filter((arg) => arg !== "--allow-production");
   const cfg = loadConfig();
   const plugin = getProviderPlugin(cfg.DELIVERY_PROVIDER);
   const providerConfig = plugin.loadConfig(process.env);
   const environment = plugin.resolveEnvironment(providerConfig);
-  if (environment !== "sandbox") throw Error("Sandbox only");
+  if (environment !== "sandbox" && !allowProduction)
+    throw Error("Sandbox only (pass --allow-production for production)");
   const db = await openStorage(cfg, undefined, {
     defaultEnvironment: environment,
     providerEnvironments: { [plugin.id]: environment },

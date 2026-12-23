@@ -9,17 +9,65 @@ import {
 import type { Action, RenderContext, Renderer } from "./commands.js";
 
 type RecordLike = Record<string, unknown>;
+type UiFlags = {
+  readonly addressWrite: boolean;
+  readonly cart: boolean;
+  readonly vouchers: boolean;
+  readonly voucherRedeem: boolean;
+  readonly checkout: boolean;
+  readonly checkoutConfirm: boolean;
+  readonly reorder: boolean;
+};
+
 type ResolvedContext = {
   readonly providerName: string;
   readonly capabilities: ProviderCapabilities;
   readonly supportedCurrencies: ReadonlySet<string>;
+  readonly ui: UiFlags;
+  readonly liveBanner?: string;
 };
 
 function resolveContext(context?: RenderContext): ResolvedContext {
+  const capabilities = context?.capabilities ?? FULL_CAPABILITIES;
+  const live = context?.environment === "production" && context.livePolicy;
+  const ui: UiFlags = live
+    ? {
+        addressWrite: capabilities.addressWrite && live.allowAddressWrites,
+        cart: capabilities.cart && live.allowCartWrites,
+        vouchers:
+          capabilities.vouchers &&
+          (live.allowVoucherDiscovery || live.allowVoucherRedemption),
+        voucherRedeem: capabilities.vouchers && live.allowVoucherRedemption,
+        checkout:
+          capabilities.checkout &&
+          Boolean(live.allowCheckout || live.allowCheckoutPreview),
+        checkoutConfirm: capabilities.checkout && live.allowCheckout,
+        reorder:
+          capabilities.reorder && live.allowCartWrites && live.allowCheckout,
+      }
+    : {
+        addressWrite: capabilities.addressWrite,
+        cart: capabilities.cart,
+        vouchers: capabilities.vouchers,
+        voucherRedeem: capabilities.vouchers,
+        checkout: capabilities.checkout,
+        checkoutConfirm: capabilities.checkout,
+        reorder: capabilities.reorder,
+      };
+  const liveBanner =
+    live && !live.allowCheckout
+      ? live.allowCheckoutPreview
+        ? "🧪 Live testing: cart & checkout preview enabled (Confirm & Pay disabled)."
+        : live.allowCartWrites
+          ? "🧪 Live testing: browsing & cart enabled (checkout disabled)."
+          : "🧪 Live testing: read-only mode (cart & checkout disabled)."
+      : undefined;
   return {
     providerName: context?.providerName ?? "Chowdeck",
-    capabilities: context?.capabilities ?? FULL_CAPABILITIES,
+    capabilities,
     supportedCurrencies: context?.supportedCurrencies ?? DEFAULT_CURRENCIES,
+    ui,
+    liveBanner,
   };
 }
 
@@ -446,6 +494,8 @@ function renderHome(
     lines.push(
       "ℹ️ Discovery mode: browse menus and prices (in-chat checkout unavailable).",
     );
+  } else if (ctx.liveBanner) {
+    lines.push(ctx.liveBanner);
   }
   if (hasUnresolved) {
     lines.push(
@@ -460,15 +510,15 @@ function renderHome(
     buttons.push(["📍 Addresses", { type: "command", name: "address" }]);
   if (caps.search)
     buttons.push(["🔍 Search Food", { type: "prompt", field: "search" }]);
-  if (caps.cart)
+  if (ctx.ui.cart)
     buttons.push(["🛒 My Cart", { type: "command", name: "cart" }]);
-  if (caps.vouchers)
+  if (ctx.ui.vouchers)
     buttons.push(["🎟️ Vouchers", { type: "command", name: "vouchers" }]);
-  if (caps.checkout)
+  if (ctx.ui.checkout)
     buttons.push(["💳 Checkout", { type: "command", name: "checkout" }]);
   if (caps.tracking)
     buttons.push(["🛵 Track Orders", { type: "command", name: "track" }]);
-  if (caps.reorder)
+  if (ctx.ui.reorder)
     buttons.push(["🔁 Reorder", { type: "command", name: "reorder" }]);
   buttons.push(["✨ AI Mode", { type: "command", name: "ai" }]);
   buttons.push(["🗑️ Delete Data", { type: "command", name: "delete_data" }]);
@@ -515,7 +565,7 @@ function renderAddresses(
 
   if (count === 0) {
     lines.push(
-      ctx.capabilities.addressWrite
+      ctx.ui.addressWrite
         ? "No saved addresses yet. Add one below to start ordering!"
         : `No saved addresses found in ${ctx.providerName}.`,
     );
@@ -523,7 +573,7 @@ function renderAddresses(
     lines.push("", "Tap an address to deliver there:");
   }
 
-  if (ctx.capabilities.addressWrite) {
+  if (ctx.ui.addressWrite) {
     kb.text("➕ Add Address", bind({ type: "prompt", field: "address" }));
   }
   kb.text("← Back", bind({ type: "back" }));
@@ -617,11 +667,19 @@ function renderResolved(data: unknown, bind: Parameters<Renderer>[1]) {
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
-function renderSelected(data: unknown, bind: Parameters<Renderer>[1]) {
-  const kb = new InlineKeyboard()
-    .text("🔍 Search Food", bind({ type: "prompt", field: "search" }))
-    .text("🔁 Reorder", bind({ type: "command", name: "reorder" }))
-    .row()
+function renderSelected(
+  data: unknown,
+  bind: Parameters<Renderer>[1],
+  ctx: ResolvedContext,
+) {
+  const kb = new InlineKeyboard().text(
+    "🔍 Search Food",
+    bind({ type: "prompt", field: "search" }),
+  );
+  if (ctx.ui.reorder) {
+    kb.text("🔁 Reorder", bind({ type: "command", name: "reorder" }));
+  }
+  kb.row()
     .text("📍 Change Address", bind({ type: "command", name: "address" }))
     .text("← Back", bind({ type: "back" }));
   return {
@@ -700,7 +758,7 @@ function renderResults(
   }
 
   kb.text("🔍 New Search", bind({ type: "prompt", field: "search" }));
-  if (ctx.capabilities.cart) {
+  if (ctx.ui.cart) {
     kb.text("🛒 Cart", bind({ type: "command", name: "cart" }));
   }
   kb.text("← Back", bind({ type: "back" }));
@@ -816,7 +874,7 @@ function renderMenu(
 
     const { variants, modifierSummary } = unavailable
       ? { variants: [], modifierSummary: "🚫 Sold out" }
-      : ctx.capabilities.cart
+      : ctx.ui.cart
         ? buildMenuItemVariants(rawItem, itemId, name)
         : { variants: [], modifierSummary: undefined };
 
@@ -855,10 +913,10 @@ function renderMenu(
     kb.row();
   }
 
-  if (ctx.capabilities.cart) {
+  if (ctx.ui.cart) {
     kb.text("🛒 Cart", bind({ type: "command", name: "cart" }));
   }
-  if (ctx.capabilities.checkout) {
+  if (ctx.ui.checkout) {
     kb.text("💳 Checkout", bind({ type: "command", name: "checkout" }));
   }
   kb.text("← Back", bind({ type: "back" }));
@@ -955,10 +1013,16 @@ function renderCart(
 
   kb.text("📝 Vendor Note", bind({ type: "prompt", field: "vendorNote" }))
     .text("🛵 Delivery Note", bind({ type: "prompt", field: "deliveryNote" }))
-    .row()
-    .text("🎟️ Vouchers", bind({ type: "command", name: "vouchers" }))
-    .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
     .row();
+  if (ctx.ui.vouchers || ctx.ui.checkout) {
+    if (ctx.ui.vouchers) {
+      kb.text("🎟️ Vouchers", bind({ type: "command", name: "vouchers" }));
+    }
+    if (ctx.ui.checkout) {
+      kb.text("💳 Checkout", bind({ type: "command", name: "checkout" }));
+    }
+    kb.row();
+  }
   if (vendorId) {
     kb.text("📖 Menu", bind({ type: "vendor", id: vendorId }));
   }
@@ -1001,7 +1065,7 @@ function renderVouchers(
       lines.push(
         `• ${code}${amount ? ` (${amount})` : ""}${desc ? ` — ${desc}` : ""}${question ? " 🔐" : ""}`,
       );
-      if (offerCount <= MAX_LIST_BUTTONS) {
+      if (ctx.ui.voucherRedeem && offerCount <= MAX_LIST_BUTTONS) {
         kb.text(
           label(`🎁 Claim ${code}`),
           bind({
@@ -1029,7 +1093,7 @@ function renderVouchers(
         ctx.supportedCurrencies,
       );
       lines.push(`• ${code}${balance ? ` — ${balance}` : ""}`);
-      if (balanceCodes.length <= MAX_LIST_BUTTONS) {
+      if (ctx.ui.voucherRedeem && balanceCodes.length <= MAX_LIST_BUTTONS) {
         kb.text(
           label(`✨ Apply ${code}`),
           bind({ type: "apply", codes: [code] }),
@@ -1038,7 +1102,7 @@ function renderVouchers(
     }
   }
 
-  if (balanceCodes.length > 1) {
+  if (ctx.ui.voucherRedeem && balanceCodes.length > 1) {
     kb.text(
       "✨ Apply All Vouchers",
       bind({ type: "apply", codes: balanceCodes.slice(0, 10) }),
@@ -1047,13 +1111,17 @@ function renderVouchers(
 
   if (offerCount === 0 && balanceCodes.length === 0) {
     lines.push("No vouchers available right now.");
-  } else {
+  } else if (ctx.ui.voucherRedeem) {
     kb.text("🧹 Clear Vouchers", bind({ type: "apply", codes: [] })).row();
   }
 
-  kb.text("🛒 Cart", bind({ type: "command", name: "cart" }))
-    .text("💳 Checkout", bind({ type: "command", name: "checkout" }))
-    .text("← Back", bind({ type: "back" }));
+  if (ctx.ui.cart) {
+    kb.text("🛒 Cart", bind({ type: "command", name: "cart" }));
+  }
+  if (ctx.ui.checkout) {
+    kb.text("💳 Checkout", bind({ type: "command", name: "checkout" }));
+  }
+  kb.text("← Back", bind({ type: "back" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -1280,6 +1348,11 @@ function renderPayments(
       ? formatMoneySafe(cartTotal + tip, currency, ctx.supportedCurrencies)
       : undefined;
   if (estTotal) lines.push(`📊 Est. before fees: ${estTotal}`);
+  if (ctx.ui.checkout && !ctx.ui.checkoutConfirm) {
+    lines.push(
+      "🧪 Preview mode: payment options & quotes are live, but Confirm & Pay is disabled.",
+    );
+  }
 
   const options = extractPaymentOptions(
     record.options,
@@ -1419,9 +1492,16 @@ function renderCheckoutApproval(
   );
   if (expiryText) lines.push(`⏳ Quote expires: ${expiryText}`);
 
-  const kb = new InlineKeyboard()
-    .text("✅ Confirm & Pay", bind({ type: "approve" }))
-    .text("❌ Cancel", bind({ type: "cancel" }));
+  const kb = new InlineKeyboard();
+  if (ctx.ui.checkoutConfirm) {
+    kb.text("✅ Confirm & Pay", bind({ type: "approve" }));
+  } else {
+    lines.push(
+      "",
+      "🧪 Preview only: final payment confirmation is disabled in live testing.",
+    );
+  }
+  kb.text("❌ Cancel", bind({ type: "cancel" }));
   return { text: clamp(lines.join("\n")), reply_markup: kb };
 }
 
@@ -1842,7 +1922,7 @@ export const render: Renderer = (model, bind, context) => {
     case "resolved":
       return renderResolved(model.data, bind);
     case "selected":
-      return renderSelected(model.data, bind);
+      return renderSelected(model.data, bind, ctx);
     case "results":
       return renderResults(model.data, bind, ctx);
     case "menu":

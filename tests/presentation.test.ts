@@ -534,6 +534,7 @@ describe("Telegram presentation renderer", () => {
 
       let cart: Args | null = null;
       let failSearch = false;
+      let failPrepare = false;
       let confirmed = 0;
       const calls: string[] = [];
       const call: Call = async (name, args) => {
@@ -593,6 +594,7 @@ describe("Telegram presentation renderer", () => {
           case "get_payment_options":
             return [{ method: "wallet", balance: 500000, eligible: true }];
           case "prepare_checkout":
+            if (failPrepare) throw Error("Restaurant closed");
             return {
               checkout_id: 5,
               expires_at: new Date(Date.now() + 60000).toISOString(),
@@ -791,6 +793,21 @@ describe("Telegram presentation renderer", () => {
 
       await cmd("/home");
       const homeMsgId = last().id;
+      if (count === "cart") {
+        expect(last().text).toContain("browsing & cart enabled");
+        expect(last().buttons.some((b) => b.text.includes("Checkout"))).toBe(
+          false,
+        );
+      }
+      if (count === "live") {
+        expect(last().text).toContain("read-only mode");
+        expect(last().buttons.some((b) => b.text.includes("My Cart"))).toBe(
+          false,
+        );
+        expect(last().buttons.some((b) => b.text.includes("Checkout"))).toBe(
+          false,
+        );
+      }
       await click("Search Food");
       if (count === 2) {
         expect(helper).toBe(900);
@@ -809,6 +826,11 @@ describe("Telegram presentation renderer", () => {
       expect(last().text).toContain("Delivery area: Lagos");
       await click("Addresses");
       expect(last().id).toBe(homeMsgId);
+      if (count === "cart" || count === "live") {
+        expect(last().buttons.some((b) => b.text.includes("Add Address"))).toBe(
+          false,
+        );
+      }
       await click("10 Admiralty Way");
       expect(last().id).toBe(homeMsgId);
       const searchText = (id: number, target?: number) =>
@@ -859,40 +881,76 @@ describe("Telegram presentation renderer", () => {
       expect(last().text).toContain("Restaurants");
       await click("Mama Put");
       expect(last().id).toBe(browseMsgId);
+      if (count === "live") {
+        expect(last().buttons.some((b) => b.text.includes("1. Jollof"))).toBe(
+          false,
+        );
+        expect(last().buttons.some((b) => b.text.includes("Cart"))).toBe(false);
+        expect(last().buttons.some((b) => b.text.includes("Checkout"))).toBe(
+          false,
+        );
+        await click("← Back");
+        expect(last().text).toContain("Restaurants");
+        await cmd("/cart");
+        expect(last().text).toContain("read-only");
+        await cmd("/checkout");
+        expect(last().text).toContain("disabled");
+        expect(calls).not.toContain("get_cart");
+        expect(cart).toBeNull();
+        return;
+      }
+      const staleMenuBtn = last().buttons.find((b) =>
+        b.text.includes("1. Jollof"),
+      )!;
       await click("1. Jollof");
       if (count === "cart") {
         expect(calls).toContain("create_cart");
+        expect(last().text).toContain("Cart · Mama Put");
         expect(last().text).toContain("Caribbean Fried Rice ×1");
+        expect(last().buttons.some((b) => b.text.includes("Checkout"))).toBe(
+          false,
+        );
+        // Clicking a superseded menu button shows an alert instead of failing silently.
+        await bot.handleUpdate({
+          update_id: ++updateId,
+          callback_query: {
+            id: String(updateId),
+            from,
+            chat_instance: "c1",
+            message: { date: 1, from, chat, message_id: browseMsgId - 1 },
+            data: staleMenuBtn.data,
+          },
+        });
+        expect(alerts.at(-1)).toContain("no longer active");
         await click("1 · ➕");
         expect(calls).toContain("update_cart");
         expect(last().text).toContain("Caribbean Fried Rice ×2");
         expect(last().text).toContain("₦11,000.00");
         await click("1 · ➖");
         expect(last().text).toContain("Caribbean Fried Rice ×1");
-        await click("Checkout");
-        expect(alerts[0]).toContain("disabled");
         await click("1 · 🗑️");
         expect(last().text).toContain("Your cart is empty");
+        await cmd("/checkout");
+        expect(last().text).toContain("disabled");
         expect(calls).not.toContain("get_payment_options");
         expect(confirmed).toBe(0);
-        return;
-      }
-      if (count === "live") {
-        await click("Cart");
-        await click("Checkout");
-        expect(alerts).toHaveLength(3);
-        expect(alerts[0]).toContain("read-only");
-        expect(alerts[2]).toContain("disabled");
-        expect(calls).not.toContain("get_cart");
-        expect(cart).toBeNull();
-        await click("← Back");
-        expect(last().text).toContain("Restaurants");
         return;
       }
       expect(last().id).toBe(browseMsgId);
       await click("Checkout");
       expect(last().id).toBe(browseMsgId);
       await click("← Back");
+      expect(last().id).toBe(browseMsgId);
+      expect(last().text).toContain("Cart");
+      await click("Checkout");
+      expect(last().id).toBe(browseMsgId);
+      // If a non-approval callback fails (e.g. closed restaurant on prepare_checkout), buttons stay active.
+      failPrepare = true;
+      await click("Wallet");
+      failPrepare = false;
+      expect(last().text).toContain("Request failed");
+      sent.pop();
+      await click("Cart");
       expect(last().id).toBe(browseMsgId);
       expect(last().text).toContain("Cart");
       await click("Checkout");

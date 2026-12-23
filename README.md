@@ -27,7 +27,7 @@
 </div>
 
 > [!IMPORTANT]
-> **Sandbox only (`v0.1.0`).** This release targets Chowdeck's sandbox MCP and rejects production startup until external phone login, real provider payloads, and the full sandbox order lifecycle are verified.
+> **Fail-closed production modes.** `CHOWDECK_ENV=production` requires encryption and **exactly one** explicit live mode: single-user controlled testing (`CHOWDECK_LIVE_READ_ONLY`, `CHOWDECK_LIVE_CART`, or `CHOWDECK_LIVE_CHECKOUT_PREVIEW`), or multi-user / public production (`CHOWDECK_LIVE_FULL=true`). See [Configuration](#-configuration) and [`.env.example`](.env.example).
 
 ---
 
@@ -164,7 +164,12 @@ All settings are validated at startup via [`src/config/env.ts`](src/config/env.t
 
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
-| `CHOWDECK_ENV` | No | `sandbox` | Chowdeck environment (`sandbox` only in `v0.1.0`; `production` startup is rejected) |
+| `DELIVERY_PROVIDER` | No | `chowdeck` | Active delivery provider plugin ID from the provider registry |
+| `CHOWDECK_ENV` | No | `sandbox` | Chowdeck environment: `sandbox` or `production` (production requires encryption + exactly one `CHOWDECK_LIVE_*` mode) |
+| `CHOWDECK_LIVE_READ_ONLY` | Live | `false` | Single-user live read-only testing (`data/live-readonly.sqlite`, 1 Telegram ID, no LLM) |
+| `CHOWDECK_LIVE_CART` | Live | `false` | Single-user live browsing + cart testing (checkout/payments/address writes blocked) |
+| `CHOWDECK_LIVE_CHECKOUT_PREVIEW` | Live | `false` | Single-user live payment options & quote preview (`confirm_checkout` hard-blocked at MCP, core, and UI) |
+| `CHOWDECK_LIVE_FULL` | Live | `false` | Multi-user / public production mode (optional allowlist, Postgres/MySQL or dedicated SQLite, optional LLM, full checkout & tracking) |
 | `DATABASE_TYPE` | No | `sqlite` | Storage engine: `sqlite`, `postgres`, or `mysql` (MariaDB / MySQL) |
 | `SQLITE_PATH` | SQLite | `./data/delvry.sqlite` | Local filesystem path for SQLite database and OS lock |
 | `DATABASE_URL` | SQL | — | Connection URL (`postgres://...` or `mysql://...`; leave unset for managed Compose overrides) |
@@ -223,7 +228,7 @@ See [SECURITY.md](SECURITY.md) for responsible disclosure.
 Stop the bot container first to release its exclusive storage lock while leaving the database running:
 
 ```powershell
-# Verify & create an encrypted offline backup archive
+# Verify & create an encrypted offline backup archive (append --allow-production in production)
 docker compose @stack stop bot
 docker compose @stack run --rm bot node dist/maintenance.js verify
 docker compose @stack run --rm bot node dist/maintenance.js backup /backups/before.delvry-backup

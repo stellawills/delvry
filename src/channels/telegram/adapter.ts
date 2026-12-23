@@ -1,4 +1,6 @@
 import { Bot, InlineKeyboard } from "grammy";
+import { LoginRequired } from "../../auth/oauth.js";
+import { HttpFailure } from "../../mcp/client.js";
 import type { Config } from "../../storage/types.js";
 import type { ProviderAuthSession } from "../../providers/types.js";
 import { registerOrdering, type Renderer } from "./commands.js";
@@ -48,7 +50,18 @@ export function telegram(
     else if (++limit.count > 60) return;
     try {
       await next();
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof LoginRequired ||
+        (error instanceof HttpFailure && error.status === 401)
+      ) {
+        await ctx.reply(
+          supportsOAuth
+            ? `🔒 Not connected to ${providerName}. Send /login to connect your account.`
+            : `⚠️ ${providerName} connection is unavailable right now.`,
+        );
+        return;
+      }
       await ctx.reply(
         "⚠️ Request failed. Tap /menu to continue, or /status to check your connection.",
       );

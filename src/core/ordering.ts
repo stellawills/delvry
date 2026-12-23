@@ -55,7 +55,7 @@ function cartTerms(value: unknown) {
   const terms = { ...parsed.data };
   delete terms.updated_at;
   delete terms.eta;
-  return terms;
+  return JSON.parse(JSON.stringify(terms)) as Record<string, unknown>;
 }
 export class OrderAccountMismatch extends Error {}
 const amount = z.number().int().nonnegative();
@@ -88,7 +88,7 @@ const cartSchema = z
   .object({
     cart_id: id,
     vendor_id: id,
-    vendor_name: z.string(),
+    vendor_name: z.string().optional(),
     address_id: id,
     items: z
       .array(z.object({ quantity: z.number().int().positive() }).passthrough())
@@ -105,7 +105,11 @@ const quoteSchema = z.object({
   }),
   payment: z.object({ label: z.string().min(1) }),
 });
-const checkout = z.object({ cart: cartSchema, prepared: quoteSchema });
+const checkout = z.object({
+  cart: cartSchema,
+  prepared: quoteSchema,
+  vendorName: z.string().optional(),
+});
 type Snapshot = z.infer<typeof checkout>;
 type Card = {
   kind: "checkout" | "address";
@@ -152,7 +156,7 @@ const readToolCapabilities: Record<ReadTool, keyof ProviderCapabilities> = {
 
 type LiveGate = Exclude<
   keyof ProviderLivePolicy,
-  "cartWriteScope" | "allowBackgroundTracking"
+  "cartWriteScope" | "checkoutScope" | "allowBackgroundTracking"
 >;
 
 const readToolLiveGate: Partial<Record<ReadTool, LiveGate>> = {
@@ -161,7 +165,7 @@ const readToolLiveGate: Partial<Record<ReadTool, LiveGate>> = {
   discover_vouchers: "allowVoucherDiscovery",
   get_cart: "allowCartWrites",
   get_voucher_balances: "allowVoucherRedemption",
-  get_payment_options: "allowCheckout",
+  get_payment_options: "allowCheckoutPreview",
 };
 
 function normalizeProvider(
@@ -210,13 +214,21 @@ export function ordering(
   const requireLiveAllowed = (gate: LiveGate) => {
     if (environment !== "production") return;
     if (resolved.livePolicy) {
-      if (!resolved.livePolicy[gate])
+      const allowed =
+        gate === "allowCheckoutPreview"
+          ? Boolean(
+              resolved.livePolicy.allowCheckout ||
+              resolved.livePolicy.allowCheckoutPreview,
+            )
+          : Boolean(resolved.livePolicy[gate]);
+      if (!allowed)
         throw Error(`${resolved.displayName} live policy disables ${gate}`);
       return;
     }
     // Legacy bare Chowdeck test runners never permit live checkout, address saves, or voucher claims.
     if (
       gate === "allowCheckout" ||
+      gate === "allowCheckoutPreview" ||
       gate === "allowAddressWrites" ||
       gate === "allowVoucherRedemption"
     )
@@ -307,9 +319,14 @@ export function ordering(
         throw e;
       }
     }
-    async function prepare(vendor: EntityId, args: Args, deliver: Deliver) {
+    async function prepare(
+      vendor: EntityId,
+      args: Args,
+      deliver: Deliver,
+      vendorName?: string,
+    ) {
       requireCapability("checkout");
-      requireLiveAllowed("allowCheckout");
+      requireLiveAllowed("allowCheckoutPreview");
       return run(async (generation, call) => {
         const revision = await tx(change);
         const cart = cartSchema.parse(
@@ -329,11 +346,16 @@ export function ordering(
           currency,
           resolved.supportedCurrencies,
         );
+        const resolvedVendorName = vendorName?.trim() || undefined;
         await stage(
           generation,
           "checkout",
           revision,
-          { cart, prepared },
+          {
+            cart,
+            prepared,
+            ...(resolvedVendorName ? { vendorName: resolvedVendorName } : {}),
+          },
           { cart, amounts, currency, total, payment: prepared.payment.label },
           Math.min(now() + 300000, Date.parse(prepared.expires_at)),
           deliver,
@@ -382,7 +404,10 @@ export function ordering(
           id: attempt,
           provider_order_id: String(order),
           vendor_id: String(cart.vendor_id),
-          vendor_name: cart.vendor_name,
+          vendor_name:
+            cart.vendor_name ??
+            s.vendorName ??
+            `Vendor #${String(cart.vendor_id)}`,
           cart_snapshot_enc: JSON.stringify({ cart, generation, order }),
           currency: quote.currency,
           total_minor: quote.amounts.total,
