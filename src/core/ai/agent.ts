@@ -12,7 +12,8 @@ const label = z
   .trim()
   .min(1)
   .max(80)
-  .regex(/^[\p{L}\p{M} &'’(),.-]+$/u);
+  .regex(/^[\p{L}\p{M}0-9 &'’(),./+-]+$/u)
+  .refine((v) => !/\d{4,}/.test(v));
 const option = z.object({
   id: entityIdSchema.optional(),
   vendor_id: entityIdSchema.optional(),
@@ -26,8 +27,8 @@ const unsafe =
 const words = (v: string) =>
   v
     .toLowerCase()
-    .split(/[^\p{L}]+/u)
-    .filter((w) => w.length > 1);
+    .split(/[^\p{L}0-9]+/u)
+    .filter((w) => w.length > 1 && /\p{L}/u.test(w));
 function catalog(
   raw: unknown,
   items: boolean,

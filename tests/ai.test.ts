@@ -151,3 +151,188 @@ it("blocks private inputs and limits token and tool budgets", async () => {
   ).rejects.toThrow("Budget");
   expect(request).toHaveBeenCalledTimes(1);
 });
+
+it("handles DeepSeek/openai_compat max_tokens, Anthropic/Gemini 2.5 multi-part responses, and digit menu labels safely", async () => {
+  const digitCatalog = async (name: string) =>
+    name === "search_restaurants"
+      ? [{ vendor_id: 10, name: "5Alive Drinks Hub" }]
+      : [
+          {
+            item_id: 77,
+            name: "5Alive Pulpy (30cl)",
+            price: 120000,
+            currency: "NGN",
+          },
+          {
+            item_id: 78,
+            name: "Drop Code 67110",
+            price: 100000,
+            currency: "NGN",
+          },
+        ];
+
+  // 1. DeepSeek (openai_compat) uses max_tokens (not max_completion_tokens) and resolves "5Alive Pulpy (30cl)" while filtering 67110.
+  const deepseekBodies: Array<Record<string, unknown>> = [];
+  const deepseekFetch: typeof fetch = async (_u, opts) => {
+    const body = JSON.parse(String(opts?.body)) as Record<string, unknown>;
+    deepseekBodies.push(body);
+    const msg = JSON.parse(
+      (body.messages as Array<{ content: string }>).at(-1)!.content,
+    ) as { choices: Array<{ ref: string; name: string }> };
+    const tool = (body.tools as Array<{ function: { name: string } }>)[0]!
+      .function.name;
+    return Response.json({
+      choices: [
+        {
+          message: {
+            tool_calls: [
+              {
+                function: {
+                  name: tool,
+                  arguments: JSON.stringify({ ref: msg.choices[0]!.ref }),
+                },
+              },
+            ],
+          },
+        },
+      ],
+    });
+  };
+  const deepseekCfg = loadConfig({
+    LLM_PROVIDER: "openai_compat",
+    LLM_BASE_URL: "https://api.deepseek.com/v1",
+    LLM_MODEL: "deepseek-chat",
+    LLM_API_KEY: "test-key",
+  });
+  const dsPlan = await assistant(deepseekCfg, deepseekFetch).plan(
+    "u1",
+    "order 5alive",
+    1,
+    digitCatalog,
+  );
+  expect(dsPlan.item).toEqual({ item_id: 77, quantity: 1, type: "menu" });
+  for (const body of deepseekBodies) {
+    expect(body).toHaveProperty("max_tokens");
+    expect(body).not.toHaveProperty("max_completion_tokens");
+    expect(JSON.stringify(body)).not.toContain("67110");
+  }
+
+  // 2. Anthropic tolerates leading text/thinking blocks with a single tool_use and rejects parallel tool_use blocks.
+  const claudeMulti =
+    (duplicate: boolean): typeof fetch =>
+    async (_u, opts) => {
+      const body = JSON.parse(String(opts?.body));
+      const msg = JSON.parse(body.messages[0].content);
+      const tool = body.tools[0].name;
+      const ref = msg.choices[0].ref;
+      return Response.json({
+        content: duplicate
+          ? [
+              { type: "tool_use", name: tool, input: { ref } },
+              { type: "tool_use", name: tool, input: { ref } },
+            ]
+          : [
+              { type: "thinking", thinking: "matching item" },
+              { type: "text", text: "Selecting option." },
+              { type: "tool_use", name: tool, input: { ref } },
+            ],
+      });
+    };
+  const claudeCfg = loadConfig({
+    LLM_PROVIDER: "anthropic",
+    LLM_MODEL: "claude-3-5-haiku-latest",
+    LLM_API_KEY: "test-key",
+  });
+  expect(
+    (
+      await assistant(claudeCfg, claudeMulti(false)).plan(
+        "u2",
+        "order rice",
+        1,
+        read,
+      )
+    ).item,
+  ).toEqual({ item_id: 123456, quantity: 1, type: "menu" });
+  await expect(
+    assistant(claudeCfg, claudeMulti(true)).plan("u2", "order rice", 1, read),
+  ).rejects.toThrow("Expected single tool call");
+
+  // 3. Gemini 2.5 Flash disables thinkingBudget, tolerates leading thought/text parts, and rejects multiple functionCalls;
+  //    Gemini 2.5 Pro omits thinkingBudget: 0.
+  const geminiBodies: Array<Record<string, unknown>> = [];
+  const geminiMulti =
+    (duplicate: boolean): typeof fetch =>
+    async (_u, opts) => {
+      const body = JSON.parse(String(opts?.body)) as Record<string, unknown>;
+      geminiBodies.push(body);
+      const msg = JSON.parse(
+        (body.contents as Array<{ parts: Array<{ text: string }> }>)[0]!
+          .parts[0]!.text,
+      );
+      const tool = (
+        body.tools as Array<{ functionDeclarations: Array<{ name: string }> }>
+      )[0]!.functionDeclarations[0]!.name;
+      const ref = msg.choices[0].ref;
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              parts: duplicate
+                ? [
+                    { functionCall: { name: tool, args: { ref } } },
+                    { functionCall: { name: tool, args: { ref } } },
+                  ]
+                : [
+                    { text: "reasoning summary", thought: true },
+                    { functionCall: { name: tool, args: { ref } } },
+                  ],
+            },
+          },
+        ],
+      });
+    };
+  const geminiFlashCfg = loadConfig({
+    LLM_PROVIDER: "gemini",
+    LLM_MODEL: "gemini-2.5-flash",
+    LLM_API_KEY: "test-key",
+  });
+  expect(
+    (
+      await assistant(geminiFlashCfg, geminiMulti(false)).plan(
+        "u3",
+        "order rice",
+        1,
+        read,
+      )
+    ).item,
+  ).toEqual({ item_id: 123456, quantity: 1, type: "menu" });
+  expect(
+    (geminiBodies[0]!.generationConfig as Record<string, unknown>)
+      .thinkingConfig,
+  ).toEqual({ thinkingBudget: 0 });
+  await expect(
+    assistant(geminiFlashCfg, geminiMulti(true)).plan(
+      "u3",
+      "order rice",
+      1,
+      read,
+    ),
+  ).rejects.toThrow("Expected single tool call");
+
+  geminiBodies.length = 0;
+  const geminiProCfg = loadConfig({
+    LLM_PROVIDER: "gemini",
+    LLM_MODEL: "gemini-2.5-pro",
+    LLM_API_KEY: "test-key",
+  });
+  await assistant(geminiProCfg, geminiMulti(false)).plan(
+    "u4",
+    "find rice",
+    1,
+    read,
+  );
+  expect(
+    (geminiBodies[0]!.generationConfig as Record<string, unknown>)
+      .thinkingConfig,
+  ).toBeUndefined();
+});
